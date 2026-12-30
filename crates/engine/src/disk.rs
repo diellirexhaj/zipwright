@@ -308,6 +308,8 @@ mod tests {
         std::fs::write(&path, vec![7u8; n as usize]).unwrap();
         let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
         let before = used_by(&path).unwrap();
+        // As with a real archive, everything is on the disk before it starts.
+        f.sync_all().unwrap();
         let mut e = Eater::new(f).unwrap();
         // Small parts in a mixed order. The last 1000 bytes and one in the middle stay.
         let step = 10_007;
@@ -326,7 +328,14 @@ mod tests {
         assert!(left[100 * step as usize..101 * step as usize].iter().all(|&b| b == 7));
         assert!(left[left.len() - 1000..].iter().all(|&b| b == 7));
         e.file.sync_all().unwrap();
-        let after = used_by(&path).unwrap();
+        // The disk may take a moment to count again.
+        let mut after = used_by(&path).unwrap();
+        for _ in 0..50 {
+            if after > UNIT * 5 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                after = used_by(&path).unwrap();
+            }
+        }
         assert!(after <= UNIT * 5 && before >= n, "{before} to {after}");
     }
 }

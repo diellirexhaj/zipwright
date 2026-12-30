@@ -157,7 +157,7 @@ pub fn find(what: &[PathBuf], progress: &Progress) -> Result<Found> {
                 continue;
             }
             #[cfg(unix)]
-            let mode = Some(std::os::unix::fs::MetadataExt::mode(&m));
+            let mode = Some(walkdir::os::unix::MetadataExt::mode(&m));
             #[cfg(not(unix))]
             let mode = None;
             let size = if kind == Kind::File { m.len() } else { 0 };

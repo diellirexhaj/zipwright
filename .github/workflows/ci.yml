@@ -26,7 +26,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
         if: runner.os != 'Linux'
       # With a screen and a graphics card made of software, so that the window is tested as well
       - if: runner.os == 'Linux'
@@ -35,4 +35,4 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -qy xvfb libgl1-mesa-dri libegl1 libgl1 libx11-xcb1 libxkbcommon-x11-0 libxcursor1 libxi6
-          xvfb-run -a -s "-screen 0 1600x1000x24" cargo test --workspace --locked
+          xvfb-run -a -s "-screen 0 1600x1000x24" cargo test --workspace --locked --no-fail-fast
