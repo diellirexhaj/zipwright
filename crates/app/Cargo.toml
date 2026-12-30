@@ -1,0 +1,31 @@
+[package]
+name = "zipwright-app"
+description = "Zipwright as a window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "zipwright"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
+png = "0.18"
+rfd = "0.18"
+zipwright-engine = { path = "../engine" }
+# The same versions that eframe opens its window with. For pictures without a window.
+glutin = "0.32"
+glutin-winit = "0.5"
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

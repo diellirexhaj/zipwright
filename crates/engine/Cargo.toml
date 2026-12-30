@@ -1,0 +1,39 @@
+[package]
+name = "zipwright-engine"
+description = "Packs and unpacks zip files on all cores, and can free the archive while it is unpacked"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crc32fast = "1.5"
+deflate64 = "0.1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# Can stop between two blocks and go on later, which is what makes a huge file resumable
+miniz_oxide = { version = "0.9", features = ["block-boundary"] }
+rayon = "1"
+serde_json = "1"
+walkdir = "3"
+zstd = { version = "0.14", default-features = false }
+
+[build-dependencies]
+cc = "1"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+walkdir = "3"
+crc32fast = "1.5"
+
+[lints]
+workspace = true

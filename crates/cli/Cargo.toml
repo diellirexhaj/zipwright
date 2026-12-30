@@ -1,0 +1,25 @@
+[package]
+name = "zipwright-cli"
+description = "Packs and unpacks zip files on all cores, and can free the archive while it is unpacked"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "zipw"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+ctrlc = "3"
+zipwright-engine = { path = "../engine" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
