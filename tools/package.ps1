@@ -15,7 +15,7 @@ Copy-Item "$built/zipwright.exe", "$built/zipw.exe", "$root/LICENSE" $folder
 Copy-Item "$root/crates/app/assets/Inter-OFL.txt", "$root/THIRD-PARTY.md" "$folder/licences"
 Copy-Item "$root/crates/engine/vendor/libdeflate/COPYING" "$folder/licences/libdeflate.txt"
 $text = @'
-Zipwright 0.1.0
+Zipwright 0.1.1
 
 zipwright.exe   the program with a window
 zipw.exe        the same without a window: zipw --help

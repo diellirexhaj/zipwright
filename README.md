@@ -75,7 +75,7 @@ Choose *Free it meanwhile*. It works with zip files. **The archive is gone at th
 3. That is noted in a small file next to the archive (`name.zip.zipwright`), and the note has to be on the disk as well.
 4. Only then the part of the archive is freed.
 
-So whenever it is cut off, open the archive again and it goes on. What is damaged is never freed, and everything else still comes out.
+So whenever it is cut off, open the archive again and it goes on. What is damaged is never freed, and everything else still comes out. With a password, it needs the same one again to go on, and the small file next to the archive does not give it away.
 
 **One huge file inside the archive** is the hard case, because there is nothing finished that could be freed. Archives made by Zipwright have a checksum for every megabyte or so, and are freed in between. For archives of other programs, Zipwright first reads the whole file once to be sure that it is good, and then frees it while writing. That takes longer, but no byte goes before the file is known to be fine.
 
@@ -125,7 +125,7 @@ It ends with 0 if everything is fine, 1 if some files failed, and 2 if it could 
 ## What it cannot do
 
 - **Make RAR or 7z.** It only reads them. RAR may only be made by WinRAR, that is in its licence.
-- **Free RAR and 7z** while unpacking, or archives with a password.
+- **Free RAR and 7z** while unpacking. It does that only with zip files, with or without a password.
 - **Set a password** when packing. It opens zip files with one, old and AES.
 - **Split zip files** (`.z01`, `.zip.001`). RAR in parts works. Tar and others do not.
 - **Add to or change** an archive that is there.

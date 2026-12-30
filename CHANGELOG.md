@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Zip files with a password can be freed while unpacking, too
+
 ## 0.1.0
 
 First version.

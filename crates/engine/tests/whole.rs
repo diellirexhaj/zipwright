@@ -108,12 +108,86 @@ impl Raw {
         data
     }
 
+    /// With a password, the old way or with AES-256
+    fn add_locked(&mut self, name: &str, plain: &[u8], packed: &[u8], method: u16, aes: bool) -> usize {
+        let (local, list) = (self.out.len(), self.list.len());
+        let data = if aes { lock_aes(packed) } else { lock_old(packed, crc32fast::hash(plain)) };
+        let at = self.add(name, plain, &data, method);
+        self.out[local + 6] |= 1;
+        self.list[list + 8] |= 1;
+        if !aes {
+            return at;
+        }
+        let mut extra = vec![0x01, 0x99, 7, 0, 2, 0, b'A', b'E', 3];
+        extra.extend(method.to_le_bytes());
+        let more = |b: &mut Vec<u8>, method: usize, crc: usize, len: usize| {
+            b[method..method + 2].copy_from_slice(&99u16.to_le_bytes());
+            b[crc..crc + 4].fill(0);
+            let n = u16::from_le_bytes([b[len], b[len + 1]]) + 11;
+            b[len..len + 2].copy_from_slice(&n.to_le_bytes());
+        };
+        more(&mut self.out, local + 8, local + 14, local + 28);
+        self.out.splice(at..at, extra.iter().copied());
+        more(&mut self.list, list + 10, list + 16, list + 30);
+        self.list.extend(extra);
+        at + 11
+    }
+
     fn save(mut self, to: &Path) {
         let at = self.out.len() as u64;
         self.out.extend(&self.list);
         self.out.extend(ending(self.n, self.list.len() as u64, at));
         std::fs::write(to, self.out).unwrap();
     }
+}
+
+fn lock_old(data: &[u8], crc: u32) -> Vec<u8> {
+    let table: Vec<u32> = (0..256u32).map(|i| (0..8).fold(i, |c, _| if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 })).collect();
+    let mut k = [0x1234_5678u32, 0x2345_6789, 0x3456_7890];
+    let next = |b: u8, k: &mut [u32; 3]| {
+        let crc = |c: u32, b: u8| table[((c ^ u32::from(b)) & 255) as usize] ^ (c >> 8);
+        k[0] = crc(k[0], b);
+        k[1] = k[1].wrapping_add(k[0] & 255).wrapping_mul(134_775_813).wrapping_add(1);
+        k[2] = crc(k[2], (k[1] >> 24) as u8);
+    };
+    b"secret".iter().for_each(|&b| next(b, &mut k));
+    let head = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, (crc >> 24) as u8];
+    let mut lock = |&b: &u8| {
+        let t = (k[2] | 2) & 0xffff;
+        next(b, &mut k);
+        b ^ (t.wrapping_mul(t ^ 1) >> 8) as u8
+    };
+    head.iter().chain(data).map(&mut lock).collect()
+}
+
+fn lock_aes(data: &[u8]) -> Vec<u8> {
+    use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
+    use hmac::{Hmac, Mac};
+    let mac = |key: &[u8], data: &[&[u8]]| -> [u8; 20] {
+        let mut m = Hmac::<sha1::Sha1>::new_from_slice(key).unwrap();
+        data.iter().for_each(|d| m.update(d));
+        m.finalize().into_bytes().into()
+    };
+    let salt = [3u8; 16];
+    let mut keys = Vec::new();
+    for k in 1..=4u32 {
+        let mut u = mac(b"secret", &[&salt, &k.to_be_bytes()]);
+        let mut sum = u;
+        for _ in 1..1000 {
+            u = mac(b"secret", &[&u]);
+            sum.iter_mut().zip(u).for_each(|(a, b)| *a ^= b);
+        }
+        keys.extend(sum);
+    }
+    let cipher = aes::Aes256::new_from_slice(&keys[..32]).unwrap();
+    let mut locked = data.to_vec();
+    for (k, part) in locked.chunks_mut(16).enumerate() {
+        let mut pad = Array::from((k as u128 + 1).to_le_bytes());
+        cipher.encrypt_block(&mut pad);
+        part.iter_mut().zip(&pad).for_each(|(a, b)| *a ^= b);
+    }
+    let end = mac(&keys[32..64], &[&locked]);
+    [&salt, &keys[64..66], &locked, &end[..10]].concat()
 }
 
 fn squeeze(data: &[u8]) -> Vec<u8> {
@@ -156,10 +230,10 @@ fn there_and_back() {
 }
 
 /// Stops again and again, goes on each time, and looks how much the disk really holds.
-fn in_bites(zip: &Path, to: &Path, check: impl Fn(&Path)) {
+fn in_bites(zip: &Path, to: &Path, password: Option<&str>, check: impl Fn(&Path)) {
     let whole = std::fs::metadata(zip).unwrap().len();
     let room = 64 * MB as u64;
-    let o = unpack::Options { room: Some(room), ..options(to, true) };
+    let o = unpack::Options { room: Some(room), password: password.map(str::to_string), ..options(to, true) };
     let mut stops = 0;
     let mut most = 0;
     for round in 1.. {
@@ -219,7 +293,7 @@ fn own_archive_in_bites() {
     let before = look(&src);
     let zip = dir.path().join("a.zip");
     pack::run(&[src], &zip, &pack::Options::default(), &Progress::default()).unwrap();
-    in_bites(&zip, &dir.path().join("out"), |to| assert_eq!(look(&to.join("src")), before));
+    in_bites(&zip, &dir.path().join("out"), None, |to| assert_eq!(look(&to.join("src")), before));
 }
 
 #[test]
@@ -235,7 +309,7 @@ fn foreign_huge_file_in_bites() {
     z.add("stored.bin", &b, &b, 0);
     let zip = dir.path().join("a.zip");
     z.save(&zip);
-    in_bites(&zip, &dir.path().join("out"), |to| {
+    in_bites(&zip, &dir.path().join("out"), None, |to| {
         assert!(std::fs::read(to.join("deflated.bin")).unwrap() == a);
         assert!(std::fs::read(to.join("small.txt")).unwrap() == c);
         assert!(std::fs::read(to.join("stored.bin")).unwrap() == b);
@@ -444,4 +518,101 @@ fn broken(seed: u32, rounds: usize) {
             assert!(std::fs::read_dir(dir.path()).unwrap().count() <= 3);
         }
     }
+}
+
+#[test]
+fn locked_archives_in_bites() {
+    for aes in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        if !can_free(dir.path()) {
+            return;
+        }
+        let (a, b) = (sample(1, 110 * MB), sample(2, 90 * MB));
+        let mut z = Raw::new();
+        z.add_locked("deflated.bin", &a, &squeeze(&a), 8, aes);
+        for i in 0..30 {
+            let d = sample(i + 9, 300_000);
+            z.add_locked(&format!("small/{i}"), &d, &squeeze(&d), 8, aes);
+        }
+        z.add("open.txt", b"no password here", b"no password here", 0);
+        z.add_locked("stored.bin", &b, &b, 0, aes);
+        let zip = dir.path().join("a.zip");
+        z.save(&zip);
+        let before = std::fs::read(&zip).unwrap();
+        let out = dir.path().join("out");
+        for (password, wrong) in [(None, false), (Some("wrong".to_string()), true)] {
+            let e = unpack::run(&zip, &unpack::Options { password, ..options(&out, true) }, &Progress::default()).unwrap_err();
+            assert_eq!(e.downcast_ref::<zipwright_engine::secret::Locked>().map(|l| l.wrong), Some(wrong), "{e:#}");
+            assert!(std::fs::read(&zip).unwrap() == before, "nothing was changed");
+        }
+        in_bites(&zip, &out, Some("secret"), |to| {
+            assert!(std::fs::read(to.join("deflated.bin")).unwrap() == a);
+            assert!(std::fs::read(to.join("stored.bin")).unwrap() == b);
+            assert_eq!(std::fs::read(to.join("open.txt")).unwrap(), b"no password here");
+            assert!((0..30).all(|i| std::fs::read(to.join(format!("small/{i}"))).unwrap() == sample(i + 9, 300_000)));
+        });
+    }
+}
+
+/// A damaged huge file with a password: nothing of it is freed.
+#[test]
+fn locked_and_damaged() {
+    for aes in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        if !can_free(dir.path()) {
+            return;
+        }
+        let a = sample(1, 100 * MB);
+        let packed = squeeze(&a);
+        let mut z = Raw::new();
+        let at = z.add_locked("huge.bin", &a, &packed, 8, aes);
+        z.add_locked("fine", b"hello", b"hello", 0, aes);
+        z.out[at + packed.len() / 2] ^= 1;
+        let zip = dir.path().join("a.zip");
+        let range = at..at + packed.len();
+        z.save(&zip);
+        let before = std::fs::read(&zip).unwrap();
+        let o = unpack::Options { password: Some("secret".into()), ..options(&dir.path().join("out"), true) };
+        let r = unpack::run(&zip, &o, &Progress::default()).unwrap();
+        assert_eq!(r.failed.len(), 1);
+        assert!(!r.archive_gone && std::fs::read(&zip).unwrap()[range.clone()] == before[range]);
+    }
+}
+
+/// A wrong password that the short check in the file lets pass must not go on with a half file.
+#[test]
+fn another_password_in_the_middle() {
+    let dir = tempfile::tempdir().unwrap();
+    if !can_free(dir.path()) {
+        return;
+    }
+    let a = sample(1, 100 * MB);
+    let mut z = Raw::new();
+    z.add_locked("huge.bin", &a, &a, 0, false);
+    let zip = dir.path().join("a.zip");
+    z.save(&zip);
+    let out = dir.path().join("out");
+    let run = |password: &str, stop: u64| {
+        let p = Progress::default();
+        let o = unpack::Options { room: Some(64 * MB as u64), password: Some(password.into()), ..options(&out, true) };
+        std::thread::scope(|s| {
+            let job = s.spawn(|| unpack::run(&zip, &o, &p));
+            while !job.is_finished() {
+                if p.written.load(Relaxed) > stop {
+                    p.stop();
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            job.join().unwrap()
+        })
+    };
+    assert!(run("secret", 40 * MB as u64).unwrap_err().is::<Stopped>());
+    let before = std::fs::read(&zip).unwrap();
+    for n in 0..600 {
+        let e = run(&format!("wrong {n}"), u64::MAX).unwrap_err();
+        assert!(e.is::<zipwright_engine::secret::Locked>(), "{e:#}");
+    }
+    assert!(std::fs::read(&zip).unwrap() == before);
+    assert!(run("secret", u64::MAX).unwrap().archive_gone);
+    assert!(std::fs::read(out.join("huge.bin")).unwrap() == a);
 }

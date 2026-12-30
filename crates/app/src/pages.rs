@@ -478,7 +478,7 @@ fn unpacking(a: &mut Archive, ui: &mut Ui) -> Option<Do> {
             hit = Some(Do::Unpack);
         }
     }
-    let can_free = a.format == Format::Zip && !a.locked;
+    let can_free = a.format == Format::Zip;
     let (r, _) = strip(ui, if can_free { 20.0 } else { 0.0 }, Sense::hover());
     let left = pos2(r.left() + 9.0, r.center().y);
     if can_free && let Some(k) = switch(ui, "Archive", left, Some(r.width() - 18.0), &["Keep the archive", "Free it meanwhile"], Some(usize::from(a.free))) {

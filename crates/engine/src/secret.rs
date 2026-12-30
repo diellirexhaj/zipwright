@@ -75,7 +75,8 @@ const RUN: usize = 64;
 
 struct New {
     aes: Aes,
-    mac: Hmac<Sha1>,
+    /// Only for reading from the beginning to the end
+    mac: Option<Hmac<Sha1>>,
     count: u128,
     pad: [u8; RUN * 16],
     used: usize,
@@ -83,7 +84,9 @@ struct New {
 
 impl New {
     fn open(&mut self, data: &mut [u8]) {
-        self.mac.update(data);
+        if let Some(m) = &mut self.mac {
+            m.update(data);
+        }
         for part in data.chunks_mut(RUN * 16) {
             let mut done = 0;
             while done < part.len() {
@@ -147,6 +150,76 @@ fn stretch(password: &[u8], salt: &[u8], out: &mut [u8]) {
     }
 }
 
+impl Key {
+    pub fn open(&mut self, data: &mut [u8]) {
+        match &mut self.how {
+            How::Old(k) => k.open(data),
+            How::New(k) => k.open(data),
+        }
+    }
+
+    /// Goes on in the middle, `used` bytes after the start, without a check at the end.
+    pub fn go_on(&mut self, used: u64, state: [u32; 3]) {
+        match &mut self.how {
+            How::New(k) => {
+                k.mac = None;
+                k.count = u128::from(used / 16);
+                k.used = k.pad.len();
+                let odd = used % 16;
+                if odd > 0 {
+                    k.refill();
+                    k.used = odd as usize;
+                }
+            }
+            How::Old(k) if used > 0 => k.0 = state,
+            How::Old(_) => {}
+        }
+    }
+
+    /// The place of the old encryption, which depends on everything before it
+    pub fn state(&self) -> Option<[u32; 3]> {
+        if let How::Old(k) = &self.how { Some(k.0) } else { None }
+    }
+}
+
+/// The place after some more bytes, which are in the clear already
+pub fn after(state: [u32; 3], clear: &[u8]) -> [u32; 3] {
+    let mut k = Old(state);
+    clear.iter().for_each(|&b| k.next(b));
+    k.0
+}
+
+fn pad(password: &str, entry: usize, used: u64) -> [u32; 4] {
+    let salt = [b"zipwright".as_slice(), &(entry as u64).to_le_bytes(), &used.to_le_bytes()].concat();
+    let mut pad = [0; 16];
+    stretch(password.as_bytes(), &salt, &mut pad);
+    let (words, _) = pad.as_chunks::<4>();
+    std::array::from_fn(|k| u32::from_le_bytes(words[k]))
+}
+
+fn sum(state: [u32; 3]) -> u32 {
+    crc32fast::hash(&state.map(u32::to_le_bytes).concat())
+}
+
+/// Locks such a place with the password. As it is, it would open the rest of the file to everybody
+/// who finds the journal.
+pub fn seal(state: [u32; 3], password: &str, entry: usize, used: u64) -> [u32; 4] {
+    let pad = pad(password, entry, used);
+    let [a, b, c] = state;
+    std::array::from_fn(|k| [a, b, c, sum(state)][k] ^ pad[k])
+}
+
+/// Opens it again. Another password than before must not go on: it would write nonsense and free
+/// the archive for it.
+pub fn unseal(lock: [u32; 4], password: &str, entry: usize, used: u64) -> Result<[u32; 3]> {
+    let pad = pad(password, entry, used);
+    let [a, b, c, check] = std::array::from_fn(|k| lock[k] ^ pad[k]);
+    if sum([a, b, c]) != check {
+        return Err(Locked { wrong: true }.into());
+    }
+    Ok([a, b, c])
+}
+
 /// Fails with `Locked` if the password cannot be the right one.
 pub fn key(f: &File, e: &Entry, password: Option<&str>) -> Result<Key> {
     let Some(password) = password.map(str::as_bytes) else { return Err(Locked { wrong: false }.into()) };
@@ -170,7 +243,7 @@ pub fn key(f: &File, e: &Entry, password: Option<&str>) -> Result<Key> {
                 _ => Aes::A256(Box::new(aes::Aes256::new_from_slice(k)?)),
             };
             let mac = Hmac::new_from_slice(&keys[long..2 * long])?;
-            let new = New { aes, mac, count: 0, pad: [0; RUN * 16], used: RUN * 16 };
+            let new = New { aes, mac: Some(mac), count: 0, pad: [0; RUN * 16], used: RUN * 16 };
             Ok(Key { how: How::New(Box::new(new)), before: salt_len as u64 + 2, after: 10 })
         }
         _ => {
@@ -220,7 +293,8 @@ impl<R: Read> Read for Open<R> {
         self.left -= n as u64;
         if self.left == 0
             && let How::New(k) = &self.how
-            && k.mac.clone().finalize().into_bytes()[..10] != self.end[..]
+            && let Some(mac) = &k.mac
+            && mac.clone().finalize().into_bytes()[..10] != self.end[..]
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "wrong checksum"));
         }

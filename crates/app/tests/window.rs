@@ -232,7 +232,7 @@ fn passwords_and_other_formats() {
         wait
         do target DIR/two
         wait
-        without Free it meanwhile
+        expect Free it meanwhile
         press Password
         type wrong
         key Enter
@@ -247,6 +247,7 @@ fn passwords_and_other_formats() {
         drop DIR/split.part002.rar
         wait
         expect RAR in 3 parts
+        without Free it meanwhile
         do target DIR/three
         wait
         press Unpack all

@@ -214,6 +214,10 @@ pub(crate) fn places(entries: &[Entry], base: &str, notes: &mut Vec<String>) -> 
     places
 }
 
+fn no_crc(e: &Entry) -> bool {
+    matches!(e.lock, Lock::Aes(_)) && e.crc == 0
+}
+
 fn hopeless(e: &Entry) -> Option<String> {
     match e.method {
         Method::Other(_) => Some(format!("it is packed with {}, which Zipwright cannot read", e.method.name())),
@@ -315,7 +319,6 @@ fn prepare(archive: &Path, o: &Options) -> Result<Prepared> {
             if let Some(why) = hopeless(e) {
                 bail!("The archive cannot be freed while unpacking, because of {:?}: {why}. Nothing was changed", e.name);
             }
-            ensure!(!e.encrypted, "An archive with a password cannot be freed while unpacking. Nothing was changed");
             // Looks at every header before anything is touched
             if !old.as_ref().is_some_and(|s| s.parts.contains_key(&i)) {
                 Zip::data_at(&file, e).with_context(|| format!("{:?}", e.name))?;
@@ -586,7 +589,7 @@ impl Job<'_> {
         for i in of(Way::Together).chain(of(Way::Bites)) {
             let part = old.parts.get(&i).copied().unwrap_or_default();
             self.bitten.store(part.out > 0, Relaxed);
-            let r = if ways[i] == Way::Bites && e(i).method == Method::Deflate {
+            let r = if ways[i] == Way::Bites && (e(i).method == Method::Deflate || e(i).encrypted) {
                 self.bites(i, part, old.tested.contains(&i))
             } else {
                 self.together(i, part, old.tested.contains(&i), &pool, threads)
@@ -816,7 +819,7 @@ impl Job<'_> {
         }
         ensure!(n == e.size, "its data in the archive is damaged (too short)");
         // With AES, the checksum may be left out, because the encryption has its own.
-        let no_crc = matches!(e.lock, Lock::Aes(_)) && e.crc == 0;
+        let no_crc = no_crc(e);
         if no_crc {
             io::copy(&mut r, &mut io::sink()).context("its data in the archive is damaged")?;
         }
@@ -992,9 +995,24 @@ impl Job<'_> {
         const BACK: usize = 32 * 1024;
         let e = &self.zip.entries[i];
         self.progress.working_on(&e.name);
-        let data_at = Zip::data_at(&self.file, e)?;
-        if !tested {
+        let mut data_at = Zip::data_at(&self.file, e)?;
+        // It may be another password than the one it was tested with.
+        if !tested || (e.encrypted && start.out == 0) {
             self.test(i)?;
+        }
+        let password = self.password.as_deref().unwrap_or_default();
+        let mut packed = e.packed;
+        let mut key = None;
+        if e.encrypted {
+            let mut k = secret::key(&self.file, e, self.password.as_deref())?;
+            // What stands around the data stays until the end, the next run needs it as well.
+            data_at += k.before;
+            packed -= k.before + k.after;
+            if start.used > 0 {
+                let lock = start.lock.context("The note about this file is not complete")?;
+                k.go_on(start.used, secret::unseal(lock, password, i, start.used)?);
+            }
+            key = Some(k);
         }
         let mut file = self.go_on(i, &start)?;
         // The decoder looks back up to 32 KiB, so it needs the end of what is already there.
@@ -1012,17 +1030,30 @@ impl Job<'_> {
         let mut input = vec![0u8; MIB as usize];
         let (mut from, mut to) = (0, 0);
         let mut read_to = start.used;
+        // Where the old encryption was at the start of the input
+        let mut place = None;
         let bite = self.bite_size();
         loop {
             self.going()?;
             if from == to {
                 from = 0;
-                to = (e.packed - read_to).min(MIB) as usize;
+                to = (packed - read_to).min(MIB) as usize;
                 disk::read_exact_at(&self.file, &mut input[..to], data_at + read_to).context("Cannot read the archive")?;
+                if let Some(k) = &mut key {
+                    place = k.state();
+                    k.open(&mut input[..to]);
+                }
                 read_to += to as u64;
             }
-            let more = if read_to < e.packed { flag::TINFL_FLAG_HAS_MORE_INPUT } else { 0 };
-            let (status, took, gave) = decompress(&mut d, &input[from..to], &mut ring, pos, flag::TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY | more);
+            let stored = e.method == Method::Stored;
+            let more = if read_to < packed { flag::TINFL_FLAG_HAS_MORE_INPUT } else { 0 };
+            let (status, took, gave) = if stored {
+                let n = (to - from).min(ring.len() - pos);
+                ring[pos..pos + n].copy_from_slice(&input[from..from + n]);
+                (if from + n == to && read_to == packed { TINFLStatus::Done } else { TINFLStatus::BlockBoundary }, n, n)
+            } else {
+                decompress(&mut d, &input[from..to], &mut ring, pos, flag::TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY | more)
+            };
             from += took;
             let new = &ring[pos..pos + gave];
             file.write_all(new)?;
@@ -1034,11 +1065,18 @@ impl Job<'_> {
             match status {
                 TINFLStatus::Done => break,
                 TINFLStatus::HasMoreOutput => {}
-                TINFLStatus::NeedsMoreInput if read_to < e.packed => {}
+                TINFLStatus::NeedsMoreInput if read_to < packed => {}
                 TINFLStatus::BlockBoundary => {
                     if now.out - noted.out >= bite {
-                        let s = d.block_boundary_state().context("The decoder is not between two blocks")?;
-                        (now.bits, now.bit_buf, now.crc) = (s.num_bits, s.bit_buf, crc.clone().finalize());
+                        if !stored {
+                            let s = d.block_boundary_state().context("The decoder is not between two blocks")?;
+                            (now.bits, now.bit_buf) = (s.num_bits, s.bit_buf);
+                        }
+                        now.crc = crc.clone().finalize();
+                        now.lock = key.is_some().then(|| {
+                            let place = place.map_or([0; 3], |p| secret::after(p, &input[..from]));
+                            secret::seal(place, password, i, now.used)
+                        });
                         self.bite(i, data_at, &file, noted.used, &now)?;
                         noted = now;
                     }
@@ -1046,7 +1084,7 @@ impl Job<'_> {
                 _ => bail!("its data in the archive is damaged"),
             }
         }
-        ensure!(now.out == e.size && crc.finalize() == e.crc, "its data in the archive is damaged (wrong checksum)");
+        ensure!(now.out == e.size && (no_crc(e) || crc.finalize() == e.crc), "its data in the archive is damaged (wrong checksum)");
         self.last_bite(i, file, noted.used)
     }
 

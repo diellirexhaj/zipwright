@@ -23,6 +23,8 @@ pub struct Part {
     pub bit_buf: u8,
     /// Checksum of what is written
     pub crc: u32,
+    /// Where the old encryption is and a checksum, locked with the password
+    pub lock: Option<[u32; 4]>,
 }
 
 #[derive(Default, Debug)]
@@ -124,7 +126,7 @@ impl Journal {
     }
 
     pub fn part(&mut self, folder: &File, entry: usize, p: &Part) -> Result<()> {
-        self.write(folder, &line(&json!({"part": entry, "out": p.out, "used": p.used, "bits": p.bits, "buf": p.bit_buf, "crc": p.crc})))
+        self.write(folder, &line(&json!({"part": entry, "out": p.out, "used": p.used, "bits": p.bits, "buf": p.bit_buf, "crc": p.crc, "lock": p.lock})))
     }
 
     pub fn remove(self) -> Result<()> {
@@ -142,7 +144,9 @@ impl State {
             self.tested.insert(i);
         } else if let Some(i) = index(&v["part"]) {
             let n = |k: &str| v[k].as_u64().unwrap_or(0);
-            self.parts.insert(i, Part { out: n("out"), used: n("used"), bits: n("bits") as u8, bit_buf: n("buf") as u8, crc: n("crc") as u32 });
+            let word = |k: usize| v["lock"][k].as_u64().map(|n| n as u32);
+            let lock = word(0).zip(word(1)).zip(word(2).zip(word(3))).map(|((a, b), (c, d))| [a, b, c, d]);
+            self.parts.insert(i, Part { out: n("out"), used: n("used"), bits: n("bits") as u8, bit_buf: n("buf") as u8, crc: n("crc") as u32, lock });
         }
     }
 }
@@ -156,7 +160,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = crate::disk::open_folder(dir.path()).unwrap();
         let zip = dir.path().join("a.zip");
-        let part = Part { out: 1 << 40, used: 77, bits: 5, bit_buf: 19, crc: 0xdead_beef };
+        let part = Part { out: 1 << 40, used: 77, bits: 5, bit_buf: 19, crc: 0xdead_beef, lock: Some([1, 0, u32::MAX, 7]) };
         let (mut j, old) = Journal::open(&zip, 10, 20, dir.path()).unwrap();
         assert!(old.is_none());
         assert!(Journal::open(&zip, 10, 20, dir.path()).is_err(), "two at the same time");
