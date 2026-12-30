@@ -27,8 +27,22 @@ pub struct Part {
     pub lock: Option<[u32; 4]>,
 }
 
+/// How far a RAR archive is. It is read from the front to the back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Flow {
+    /// Everything before this entry is finished.
+    pub entry: usize,
+    /// As in `Part`
+    pub out: u64,
+    pub used: u64,
+    pub crc: u32,
+    /// Which of the two files next to the archive has the state of the decoder, and its checksum
+    pub side: Option<(u8, u32)>,
+}
+
 #[derive(Default, Debug)]
 pub struct State {
+    pub flow: Option<Flow>,
     pub done: HashSet<usize>,
     pub tested: HashSet<usize>,
     pub parts: HashMap<usize, Part>,
@@ -95,7 +109,7 @@ impl Journal {
             state.note(&v);
             good += l.len() as u64;
         }
-        file.set_len(good)?;
+        crate::disk::patiently(|| file.set_len(good))?;
         file.seek(SeekFrom::End(0))?;
         let mut journal = Self { file, path };
         if first {
@@ -129,9 +143,13 @@ impl Journal {
         self.write(folder, &line(&json!({"part": entry, "out": p.out, "used": p.used, "bits": p.bits, "buf": p.bit_buf, "crc": p.crc, "lock": p.lock})))
     }
 
+    pub fn flow(&mut self, folder: &File, f: &Flow) -> Result<()> {
+        self.write(folder, &line(&json!({"flow": f.entry, "out": f.out, "used": f.used, "crc": f.crc, "side": f.side})))
+    }
+
     pub fn remove(self) -> Result<()> {
         drop(self.file);
-        std::fs::remove_file(&self.path).with_context(|| format!("Cannot delete {}", self.path.display()))
+        crate::disk::patiently(|| std::fs::remove_file(&self.path)).with_context(|| format!("Cannot delete {}", self.path.display()))
     }
 }
 
@@ -142,6 +160,10 @@ impl State {
             self.done.extend(list.iter().filter_map(index));
         } else if let Some(i) = index(&v["tested"]) {
             self.tested.insert(i);
+        } else if let Some(entry) = index(&v["flow"]) {
+            let n = |k: &str| v[k].as_u64().unwrap_or(0);
+            let side = v["side"][0].as_u64().zip(v["side"][1].as_u64()).map(|(k, crc)| (k as u8, crc as u32));
+            self.flow = Some(Flow { entry, out: n("out"), used: n("used"), crc: n("crc") as u32, side });
         } else if let Some(i) = index(&v["part"]) {
             let n = |k: &str| v[k].as_u64().unwrap_or(0);
             let word = |k: usize| v["lock"][k].as_u64().map(|n| n as u32);

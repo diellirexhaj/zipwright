@@ -247,16 +247,25 @@ fn passwords_and_other_formats() {
         drop DIR/split.part002.rar
         wait
         expect RAR in 3 parts
-        without Free it meanwhile
         do target DIR/three
         wait
         press Unpack all
         wait
         expect Unpacked
+        drop DIR/split.part002.rar
+        wait
+        do target DIR/four
+        wait
+        press Archive: Free it meanwhile
+        wait
+        press Unpack and free the archive
+        wait
+        expect The archive is gone, its files are all there.
         ",
     );
     if played {
-        for k in ["two", "three"] {
+        assert!(!dir.path().join("split.part001.rar").exists() || !disk::can_free_parts(dir.path()).unwrap());
+        for k in ["two", "three", "four"] {
             for f in ["a/text.txt", "noise.bin"] {
                 assert!(std::fs::read(dir.path().join("one").join(f)).unwrap() == std::fs::read(dir.path().join(k).join(f)).unwrap());
             }

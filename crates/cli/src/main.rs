@@ -139,7 +139,7 @@ fn line(p: &Progress, freeing: bool, seconds: f64) {
     let share = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f64 * 100.0 / b as f64 };
     let mut l = match p.to_test.load(Relaxed) {
         0 => format!("{:5.1} %  {} of {}  {}/s", share(done, total), size(done), size(total), size((done as f64 / seconds.max(0.1)) as u64)),
-        n => format!("{:5.1} %  testing a huge file before it is freed: {:.0} %", share(done, total), share(p.testing.load(Relaxed), n)),
+        n => format!("{:5.1} %  checking before anything is freed: {:.0} %", share(done, total), share(p.testing.load(Relaxed), n)),
     };
     if freeing {
         l += &format!("  freed {}", size(p.freed.load(Relaxed)));

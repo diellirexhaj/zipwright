@@ -227,6 +227,18 @@ mod system {
 
 pub use system::{free_space, identity, open_folder, push, settle, used_by};
 
+/// Virus scanners hold a file for a moment after a program ended. That is worth some patience.
+pub fn patiently<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..100 {
+        match f() {
+            // In use, locked, or open in memory
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224)) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            r => return r,
+        }
+    }
+    f()
+}
+
 /// Tries on a small file next to the archive whether this disk can give back parts of a file.
 pub fn can_free_parts(folder: &Path) -> Result<bool> {
     let path = folder.join(format!(".zipwright-try-{}", std::process::id()));

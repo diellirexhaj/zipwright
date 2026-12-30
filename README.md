@@ -68,7 +68,7 @@ Walk through the folders as on a disk, or search all of them at once. A double c
 
 ## Freeing the archive
 
-Choose *Free it meanwhile*. It works with zip files. **The archive is gone at the end**, that is the point of it. This is the order for every part:
+Choose *Free it meanwhile*. It works with zip files and with RAR 5, the usual format of WinRAR today. **The archive is gone at the end**, that is the point of it. This is the order for every part:
 
 1. The file is written and its checksum compared.
 2. The system has to confirm that it is on the disk, not only in memory.
@@ -78,6 +78,8 @@ Choose *Free it meanwhile*. It works with zip files. **The archive is gone at th
 So whenever it is cut off, open the archive again and it goes on. What is damaged is never freed, and everything else still comes out. With a password, it needs the same one again to go on, and the small file next to the archive does not give it away.
 
 **One huge file inside the archive** is the hard case, because there is nothing finished that could be freed. Archives made by Zipwright have a checksum for every megabyte or so, and are freed in between. For archives of other programs, Zipwright first reads the whole file once to be sure that it is good, and then frees it while writing. That takes longer, but no byte goes before the file is known to be fine.
+
+**RAR** has no place where its reader could just start again. So Zipwright reads all of the archive once and checks it. If anything is damaged, it stays as it is. Then the files are written from the first to the last, and at every point where something is freed, the state of the reader goes into a file next to the archive as well. RAR in parts works too: every part shrinks, and all are gone at the end. The recovery record goes first, because it is of no use any more.
 
 **How much extra space:** about a tenth of the archive, at least 64 MB and at most 4 GB. `--room` changes it. If files are much larger than the archive, they of course need their space at the end. Before it starts, Zipwright says what it needs, and it does not touch anything if that is not there.
 
@@ -105,7 +107,7 @@ It ends with 0 if everything is fine, 1 if some files failed, and 2 if it could 
 - The compression is [libdeflate](https://github.com/ebiggers/libdeflate), with a small addition that lets it work on pieces of a stream (`crates/engine/vendor`).
 - Freeing means making holes in the file (`FSCTL_SET_ZERO_DATA`, `fallocate`, `F_PUNCHHOLE`). Nothing is copied or moved.
 - To stop in the middle of a huge file of another program and go on later, Zipwright notes the place between two deflate blocks, down to the bit.
-- RAR is read by [rars](https://crates.io/crates/rars) and 7z by [sevenz-rust2](https://crates.io/crates/sevenz-rust2), both written in Rust. There is no code of UnRAR in it.
+- For freeing RAR, Zipwright has its own reader (`crates/engine/src/rar5.rs`), which can write down its state between two blocks and go on from there. Everything else of RAR is read by [rars](https://crates.io/crates/rars), and 7z by [sevenz-rust2](https://crates.io/crates/sevenz-rust2), both written in Rust. There is no code of UnRAR in it.
 
 | Crate | What is in it |
 | --- | --- |
@@ -116,6 +118,7 @@ It ends with 0 if everything is fine, 1 if some files failed, and 2 if it could 
 ## How it was tested
 
 - **Killed in the middle:** a test ends the program without a warning, starts it again, and repeats that until the archive is unpacked, over 30 times on this computer. Then every byte has to be right. Another one stops it at many points and measures what the disk really holds.
+- **RAR archives of WinRAR 7.01** of 350 MB, one huge file, normal, solid with a recovery record, and in parts, were freed and killed again and again in between. Every file was the same afterwards. That was done by hand, a smaller one is in the automatic tests.
 - **With other programs:** WinRAR 7.01, .NET, Python, Info-ZIP `unzip` and the tar of Windows unpack its archives, and it unpacks those of WinRAR, .NET, Python and tar.
 - **RAR, 7z and passwords:** archives of WinRAR 7.01, normal, solid, in parts, with copies, with a password and with hidden names. Of 114 difficult RAR files from the tests of libarchive, old formats included, Zipwright and UnRAR agree on 111. The other three are damaged on purpose, and Zipwright refuses them.
 - **Damaged and evil archives:** 1,500 broken ones in every test run, names that want to leave the folder, files that are there twice, entries that share their data.
@@ -125,13 +128,13 @@ It ends with 0 if everything is fine, 1 if some files failed, and 2 if it could 
 ## What it cannot do
 
 - **Make RAR or 7z.** It only reads them. RAR may only be made by WinRAR, that is in its licence.
-- **Free RAR and 7z** while unpacking. It does that only with zip files, with or without a password.
+- **Free 7z**, RAR with a password, and the older format RAR 4. They can only be unpacked the normal way.
 - **Set a password** when packing. It opens zip files with one, old and AES.
 - **Split zip files** (`.z01`, `.zip.001`). RAR in parts works. Tar and others do not.
 - **Add to or change** an archive that is there.
 - **Bring back an archive that was freed.** Pack the files again if you need it.
 
-If you want to free RAR or 7z archives as well, look at [HatchZip](https://github.com/xevrion/hatchzip).
+If you want to free 7z archives as well, look at [HatchZip](https://github.com/xevrion/hatchzip).
 
 ## License
 

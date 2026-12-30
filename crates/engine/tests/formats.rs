@@ -2,7 +2,9 @@
 
 use sevenz_rust2 as sz;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use zipwright_engine::other::{self, Format};
+use zipwright_engine::progress::Stopped;
 use zipwright_engine::secret::Locked;
 use zipwright_engine::{Progress, unpack};
 
@@ -184,14 +186,133 @@ fn damaged() {
     }
 }
 
+/// The content of the archives `big*.rar`
+fn lines(mut x: u32, n: u32) -> Vec<u8> {
+    let mut o = Vec::new();
+    for i in 0..n {
+        if i % 64 == 0 {
+            x = x.wrapping_mul(1103515245).wrapping_add(12345) & 0x7fff_ffff;
+        }
+        o.extend(format!("{}: ", x >> 24).bytes());
+        o.extend(std::iter::repeat_n(97 + (x >> 16) as u8 % 4, 200 + (x >> 20) as usize % 200));
+        o.push(b'\n');
+    }
+    o
+}
+
+fn can_free(dir: &Path) -> bool {
+    let can = zipwright_engine::disk::can_free_parts(dir).unwrap();
+    assert!(can || std::env::var_os("ZIPWRIGHT_NEEDS_FREEING").is_none());
+    can
+}
+
 #[test]
-fn only_zip_can_be_freed() {
+fn rar_is_freed_in_bites() {
     let dir = tempfile::tempdir().unwrap();
+    if !can_free(dir.path()) {
+        return;
+    }
+    let second = lines(2, 160_000);
+    let all = [("big.txt", lines(1, 300_000)), ("second.txt", second.clone()), ("copy.txt", second), ("empty", vec![]), ("small.txt", lines(3, 50))];
+    std::thread::scope(|s| {
+        for name in ["big.rar", "bigsolid.rar", "bigcopies.rar"] {
+            let (dir, all) = (dir.path(), &all);
+            s.spawn(move || {
+                let home = dir.join(name.trim_end_matches(".rar"));
+                std::fs::create_dir(&home).unwrap();
+                let (p, to) = (home.join(name), home.join("out"));
+                std::fs::copy(data(name), &p).unwrap();
+                let o = unpack::Options { free: true, room: Some(1), ..options(&to, None) };
+                let mut stops = 0;
+                // Stops a little later every time, counted from where the last one was
+                loop {
+                    let progress = Progress::default();
+                    let limit = 7_000_000 * (stops + 1);
+                    let done = std::sync::atomic::AtomicBool::new(false);
+                    let r = std::thread::scope(|s| {
+                        s.spawn(|| {
+                            while !done.load(Relaxed) {
+                                if stops < 12 && progress.done.load(Relaxed) > limit {
+                                    progress.stop();
+                                }
+                                std::thread::sleep(std::time::Duration::from_micros(200));
+                            }
+                        });
+                        let r = unpack::run(&p, &o, &progress);
+                        done.store(true, Relaxed);
+                        r
+                    });
+                    match r {
+                        Ok(r) => {
+                            assert!(r.failed.is_empty() && r.archive_gone);
+                            break;
+                        }
+                        Err(e) => assert!(e.is::<Stopped>(), "{name}: {e:#}"),
+                    }
+                    stops += 1;
+                    if p.exists() && unpack::begun(&p) {
+                        assert!(unpack::run(&p, &options(&home.join("other"), None), &Progress::default()).is_err(), "only freeing can go on");
+                    }
+                }
+                assert!(stops >= 3, "{name}: only {stops} stops");
+                for (n, d) in all {
+                    assert!(std::fs::read(to.join(n)).unwrap() == *d, "{name}: {n}");
+                }
+                let left: Vec<_> = std::fs::read_dir(&home).unwrap().map(|e| e.unwrap().file_name()).collect();
+                assert_eq!(left, ["out"], "{name}");
+            });
+        }
+    });
+}
+
+#[test]
+fn small_rar_is_freed() {
+    let dir = tempfile::tempdir().unwrap();
+    if !can_free(dir.path()) {
+        return;
+    }
+    for name in ["plain.rar", "solid.rar", "copies.rar", "split.part001.rar", "split.part002.rar"] {
+        let home = dir.path().join(name);
+        std::fs::create_dir(&home).unwrap();
+        for f in std::fs::read_dir(data("")).unwrap().map(|e| e.unwrap()) {
+            let n = f.file_name().into_string().unwrap();
+            if n == name || name.starts_with("split") && n.starts_with("split") {
+                std::fs::copy(f.path(), home.join(n)).unwrap();
+            }
+        }
+        let o = unpack::Options { free: true, ..options(&home.join("out"), None) };
+        let r = unpack::run(&home.join(name), &o, &Progress::default()).unwrap();
+        assert!(r.archive_gone && r.files == 6, "{name}: {r:?}");
+        all_there(&home.join("out"));
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1, "{name}");
+    }
+}
+
+#[test]
+fn what_cannot_be_freed_stays_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |p: &Path| {
+        let before = std::fs::read(p).unwrap();
+        let o = unpack::Options { free: true, ..options(&dir.path().join("out"), Some("secret")) };
+        assert!(unpack::run(p, &o, &Progress::default()).is_err());
+        assert!(std::fs::read(p).unwrap() == before && !dir.path().join("out").exists());
+    };
     let p = dir.path().join("a.rar");
-    std::fs::copy(data("plain.rar"), &p).unwrap();
-    let o = unpack::Options { free: true, ..options(&dir.path().join("out"), None) };
-    assert!(unpack::run(&p, &o, &Progress::default()).is_err());
-    assert_eq!(std::fs::read(&p).unwrap(), std::fs::read(data("plain.rar")).unwrap());
+    std::fs::copy(data("password.rar"), &p).unwrap();
+    check(&p);
+    if !can_free(dir.path()) {
+        return;
+    }
+    // Damage in the last file is found before the first one is freed.
+    for name in ["plain.rar", "solid.rar", "big.rar"] {
+        let mut b = std::fs::read(data(name)).unwrap();
+        for at in [b.len() / 2, b.len() - 300] {
+            b[at] ^= 0x10;
+            std::fs::write(&p, &b).unwrap();
+            check(&p);
+            b[at] ^= 0x10;
+        }
+    }
 }
 
 #[cfg(windows)]

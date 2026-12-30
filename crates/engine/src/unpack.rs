@@ -35,7 +35,7 @@ pub const LEAST_ROOM: u64 = 64 * MIB;
 /// How often finished files are noted at least. Work since then is lost if the computer goes off.
 const NOTE: Duration = Duration::from_secs(1);
 /// Space that is always left alone
-const RESERVE: u64 = 32 * MIB;
+pub(crate) const RESERVE: u64 = 32 * MIB;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -145,14 +145,18 @@ pub fn show(p: &Path) -> String {
     }
 }
 
+fn first(archive: &Path) -> PathBuf {
+    other::format(archive).map_or_else(|| archive.to_path_buf(), |f| other::first(archive, f))
+}
+
 /// Whether an earlier run already freed a part of this archive
 pub fn begun(archive: &Path) -> bool {
-    journal::target_of(archive).is_some()
+    journal::target_of(&first(archive)).is_some()
 }
 
 /// The folder that an archive goes into if nobody says something else: its name without the ending.
 pub fn default_target(archive: &Path) -> PathBuf {
-    if let Some(t) = journal::target_of(archive) {
+    if let Some(t) = journal::target_of(&first(archive)) {
         return t;
     }
     let to = archive.with_extension("");
@@ -276,7 +280,7 @@ struct Prepared {
     old: Option<State>,
 }
 
-fn open_archive(archive: &Path, free: bool) -> Result<File> {
+pub(crate) fn open_archive(archive: &Path, free: bool) -> Result<File> {
     let mut o = std::fs::OpenOptions::new();
     o.read(true).write(free);
     #[cfg(windows)]
@@ -479,7 +483,7 @@ pub fn run(archive: &Path, o: &Options, progress: &Progress) -> Result<Report> {
             // The folders have no notes of their own
             disk::settle(&f.folder, &f.folder).or_else(|_| f.folder.sync_all()).ok();
             drop((eater, file));
-            std::fs::remove_file(archive).context("Everything is unpacked, but the empty archive could not be deleted")?;
+            disk::patiently(|| std::fs::remove_file(archive)).context("Everything is unpacked, but the empty archive could not be deleted")?;
             journal.remove()?;
             report.archive_gone = true;
             progress.mark(0, plan.archive);
@@ -597,7 +601,7 @@ impl Job<'_> {
             let r = r.map_err(|e| {
                 if !self.bitten.load(Relaxed) {
                     // Half a file is of no use.
-                    let _ = std::fs::remove_file(&self.paths[i]);
+                    let _ = disk::patiently(|| std::fs::remove_file(&self.paths[i]));
                     return e;
                 }
                 if is_fatal(&e) { e } else { e.context("Only the beginning of this file could be unpacked") }
@@ -702,7 +706,7 @@ impl Job<'_> {
     fn create(&self, i: usize) -> Result<File> {
         let p = &self.paths[i];
         if self.replace && p.symlink_metadata().is_ok() {
-            std::fs::remove_file(p).with_context(|| format!("Cannot replace {}", show(p)))?;
+            disk::patiently(|| std::fs::remove_file(p)).with_context(|| format!("Cannot replace {}", show(p)))?;
         }
         File::create_new(p).with_context(|| format!("Cannot write {}", show(p)))
     }
@@ -740,7 +744,7 @@ impl Job<'_> {
             Ok(()) => self.close(i, f),
             Err((e, wrote)) => {
                 drop(f);
-                let _ = std::fs::remove_file(&self.paths[i]);
+                let _ = disk::patiently(|| std::fs::remove_file(&self.paths[i]));
                 self.progress.done.fetch_sub(wrote, Relaxed);
                 self.progress.written.fetch_sub(wrote, Relaxed);
                 Err(e)
@@ -837,8 +841,10 @@ impl Job<'_> {
             format!("A part of this file was already unpacked and freed in the archive, but {} is not there any more. Put it back to go on", show(p))
         })?;
         ensure!(f.metadata()?.len() >= part.out, "{} is shorter than it was. It has to stay as it is until the job is finished", show(p));
-        f.set_len(part.out)?;
-        f.seek(SeekFrom::End(0))?;
+        // A virus scanner can hold the file for a long time, then it keeps its length. What is behind this
+        // place comes from the run before, and is written over with the same.
+        let _ = f.set_len(part.out);
+        f.seek(SeekFrom::Start(part.out))?;
         Ok(f)
     }
 
@@ -1103,7 +1109,7 @@ impl Job<'_> {
         match std::str::from_utf8(&to) {
             Ok(t) if names::link_stays_inside(&own, t) => {
                 if self.replace && p.symlink_metadata().is_ok() {
-                    std::fs::remove_file(p)?;
+                    disk::patiently(|| std::fs::remove_file(p))?;
                 }
                 std::os::unix::fs::symlink(t, p).with_context(|| format!("Cannot make the link {}", show(p)))?;
             }

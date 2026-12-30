@@ -2,6 +2,7 @@
 //! Here their files are named, written by several threads, and reported like those of a zip file.
 
 use crate::disk;
+use crate::melt;
 use crate::names;
 use crate::progress::{Progress, Stopped};
 use crate::secret::Locked;
@@ -97,11 +98,12 @@ fn entry(name: String, kind: Kind, method: Method, encrypted: bool, packed: u64,
 
 // RAR
 
-struct Rar {
-    volumes: Vec<rars::Archive>,
-    members: Vec<ArchiveMember>,
-    entries: Vec<Entry>,
-    size: u64,
+pub(crate) struct Rar {
+    pub volumes: Vec<rars::Archive>,
+    pub paths: Vec<PathBuf>,
+    pub members: Vec<ArchiveMember>,
+    pub entries: Vec<Entry>,
+    pub size: u64,
 }
 
 fn rar_error(e: &rars::Error, tried: bool) -> Error {
@@ -130,7 +132,7 @@ impl Rar {
         let members = rars::volume_members(&volumes).map_err(|e| rar_error(&e, password.is_some()))?;
         let encoding = rars::detect_volume_legacy_name_encoding(&volumes);
         let entries = members.iter().map(|m| rar_entry(m, encoding)).collect();
-        Ok(Self { volumes, members, entries, size })
+        Ok(Self { volumes, paths, members, entries, size })
     }
 }
 
@@ -606,7 +608,7 @@ fn ready(p: &Path, f: Format, password: Option<&str>) -> Result<Ready> {
 }
 
 fn plan(r: &Ready, o: &Options) -> Result<Plan> {
-    ensure!(!o.free, "Only zip files can be freed while unpacking. Nothing was changed");
+    ensure!(!o.free, "Only zip and RAR files can be freed while unpacking. Nothing was changed");
     let target = full(&o.target)?;
     ensure!(!target.exists() || target.is_dir(), "{} is a file, not a folder", show(&target));
     let have = disk::free_space(existing(&target)).context("Cannot ask for the free space")?;
@@ -620,12 +622,39 @@ fn plan(r: &Ready, o: &Options) -> Result<Plan> {
     Ok(p)
 }
 
+/// Notes and names belong to the first part of a split archive.
+pub(crate) fn first(p: &Path, f: Format) -> PathBuf {
+    if f == Format::Rar { rars::volume_name::find_first(p).unwrap_or_else(|| p.to_path_buf()) } else { p.to_path_buf() }
+}
+
+fn whole(archive: &Path, o: &Options) -> Result<()> {
+    let begun = crate::unpack::begun(archive) && !o.free;
+    ensure!(!begun, "This archive is already partly freed. Go on with freeing, the rest of the files is only complete that way");
+    Ok(())
+}
+
 pub(crate) fn check(p: &Path, f: Format, o: &Options) -> Result<Plan> {
-    plan(&ready(p, f, o.password.as_deref())?, o)
+    let p = &first(p, f);
+    let r = ready(p, f, o.password.as_deref())?;
+    match &r.source {
+        Source::Rar(rar) if o.free => melt::prepare(p, rar, o).map(|p| p.plan),
+        _ => {
+            whole(p, o)?;
+            plan(&r, o)
+        }
+    }
 }
 
 pub(crate) fn run(archive: &Path, f: Format, o: &Options, progress: &Progress) -> Result<Report> {
-    let r = ready(archive, f, o.password.as_deref())?;
+    let archive = &first(archive, f);
+    let mut r = ready(archive, f, o.password.as_deref())?;
+    if o.free {
+        r = match r.source {
+            Source::Rar(rar) => return melt::run(archive, *rar, o, progress),
+            source => Ready { source, ..r },
+        };
+    }
+    whole(archive, o)?;
     let plan = plan(&r, o)?;
     if plan.need > plan.have {
         bail!("Not enough space: {} are needed, {} are free. Nothing was changed", text::size(plan.need), text::size(plan.have));

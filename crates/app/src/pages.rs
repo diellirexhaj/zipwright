@@ -478,7 +478,7 @@ fn unpacking(a: &mut Archive, ui: &mut Ui) -> Option<Do> {
             hit = Some(Do::Unpack);
         }
     }
-    let can_free = a.format == Format::Zip;
+    let can_free = a.format != Format::SevenZip;
     let (r, _) = strip(ui, if can_free { 20.0 } else { 0.0 }, Sense::hover());
     let left = pos2(r.left() + 9.0, r.center().y);
     if can_free && let Some(k) = switch(ui, "Archive", left, Some(r.width() - 18.0), &["Keep the archive", "Free it meanwhile"], Some(usize::from(a.free))) {
@@ -694,7 +694,7 @@ fn running(j: &Running, ui: &mut Ui, r: Rect) -> Option<Do> {
     let foot = Rect::from_min_max(pos2(r.left(), r.bottom() - 24.0), r.max);
     ui.painter().rect_filled(foot, 0.0, G1);
     let now = if to_test > 0 {
-        format!("Testing all of {} before its first part is freed: {:.0} %", p.now(), p.testing.load(Relaxed) as f64 * 100.0 / to_test as f64)
+        format!("Checking everything before the first part is freed: {:.0} %   {}", p.testing.load(Relaxed) as f64 * 100.0 / to_test as f64, p.now())
     } else {
         p.now()
     };

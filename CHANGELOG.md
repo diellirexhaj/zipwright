@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0
+
+- Frees RAR archives while unpacking: RAR 5 and newer, normal, solid and in parts. All of the archive is checked before the first byte is freed
+- Going on after a crash waits when a virus scanner still has the last file open
+
 ## 0.1.1
 
 - Zip files with a password can be freed while unpacking, too
