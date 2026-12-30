@@ -7,9 +7,12 @@ use crate::deflate::{Decompressor, END};
 use crate::disk::{self, Eater, From as Slice};
 use crate::journal::{self, Journal, Part, State};
 use crate::names;
+use crate::other;
 use crate::progress::{Progress, Stopped};
+use crate::secret::{self, Locked};
 use crate::text;
-use crate::zip::{Entry, Kind, Method, Zip};
+use crate::zip::{Entry, Kind, Lock, Method, Zip};
+use crate::zone;
 use anyhow::{Context, Error, Result, bail, ensure};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -18,7 +21,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 /// Files up to this size are unpacked in memory, in one go.
@@ -29,6 +32,8 @@ const WIDE: u64 = 64 * MIB;
 const WINDOW: u64 = 128 * MIB;
 /// The least extra space that `free` works with
 pub const LEAST_ROOM: u64 = 64 * MIB;
+/// How often finished files are noted at least. Work since then is lost if the computer goes off.
+const NOTE: Duration = Duration::from_secs(1);
 /// Space that is always left alone
 const RESERVE: u64 = 32 * MIB;
 
@@ -41,6 +46,21 @@ pub struct Options {
     pub room: Option<u64>,
     pub overwrite: bool,
     pub threads: Option<usize>,
+    pub password: Option<String>,
+    /// Only these entries of the list
+    pub only: Option<Vec<usize>>,
+    /// A folder of the archive that is left away in front of the names, with a "/" at its end
+    pub base: String,
+}
+
+impl Options {
+    /// For every entry whether it is wanted
+    pub(crate) fn wanted(&self, n: usize) -> Vec<bool> {
+        let Some(only) = &self.only else { return vec![true; n] };
+        let mut w = vec![false; n];
+        only.iter().filter(|&&i| i < n).for_each(|&i| w[i] = true);
+        w
+    }
 }
 
 /// What would happen
@@ -95,7 +115,7 @@ enum Way {
 }
 
 /// The nearest folder that is already there
-fn existing(p: &Path) -> &Path {
+pub(crate) fn existing(p: &Path) -> &Path {
     let mut p = p;
     while !p.exists() {
         match p.parent() {
@@ -106,7 +126,7 @@ fn existing(p: &Path) -> &Path {
     p
 }
 
-fn full(p: &Path) -> Result<PathBuf> {
+pub(crate) fn full(p: &Path) -> Result<PathBuf> {
     let base = existing(p);
     let whole = base.canonicalize().with_context(|| format!("Cannot open {}", base.display()))?;
     Ok(match p.strip_prefix(base) {
@@ -137,6 +157,13 @@ pub fn default_target(archive: &Path) -> PathBuf {
     }
     let to = archive.with_extension("");
     let free = |p: &Path| !p.exists() || p.read_dir().is_ok_and(|mut d| d.next().is_none());
+    // Only the name of the whole set
+    let part = to.file_name().map(|n| n.to_string_lossy().into_owned()).and_then(|n| {
+        let (name, end) = n.rsplit_once('.')?;
+        let digits = end.get(4..).filter(|_| end.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("part")))?;
+        (!name.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| name.to_string())
+    });
+    let to = part.map_or(to.clone(), |n| to.with_file_name(n));
     if free(&to) {
         return to;
     }
@@ -144,9 +171,17 @@ pub fn default_target(archive: &Path) -> PathBuf {
     (2..).map(|n| to.with_file_name(format!("{name} ({n})"))).find(|p| free(p)).expect("some number is free")
 }
 
+/// A name seen from a folder of the archive
+fn inside<'n>(name: &'n str, base: &str) -> &'n str {
+    match name.get(..base.len()) {
+        Some(front) if front.replace('\\', "/") == base => &name[base.len()..],
+        _ => name,
+    }
+}
+
 /// A name for every entry that is possible here and that no other entry has
-fn places(entries: &[Entry], notes: &mut Vec<String>) -> Vec<Vec<String>> {
-    let safe: Vec<Vec<String>> = entries.iter().map(|e| names::safe(&e.name)).collect();
+pub(crate) fn places(entries: &[Entry], base: &str, notes: &mut Vec<String>) -> Vec<Vec<String>> {
+    let safe: Vec<Vec<String>> = entries.iter().map(|e| names::safe(inside(&e.name, base))).collect();
     let mut folders = HashSet::new();
     for (e, p) in entries.iter().zip(&safe) {
         let n = if e.kind == Kind::Folder { p.len() } else { p.len().saturating_sub(1) };
@@ -169,7 +204,7 @@ fn places(entries: &[Entry], notes: &mut Vec<String>) -> Vec<Vec<String>> {
                 q = names::numbered(&p, n);
             }
             taken.insert(names::key(&q));
-            renamed += u64::from(q.join("/") != e.name.replace('\\', "/"));
+            renamed += u64::from(q.join("/") != inside(&e.name, base).replace('\\', "/"));
             q
         })
         .collect();
@@ -180,12 +215,9 @@ fn places(entries: &[Entry], notes: &mut Vec<String>) -> Vec<Vec<String>> {
 }
 
 fn hopeless(e: &Entry) -> Option<String> {
-    if e.encrypted || e.method == Method::Other(99) {
-        return Some("it has a password, which Zipwright cannot open yet".into());
-    }
     match e.method {
         Method::Other(_) => Some(format!("it is packed with {}, which Zipwright cannot read", e.method.name())),
-        Method::Stored if e.packed != e.size => Some("the archive is damaged at this place".into()),
+        Method::Stored if e.packed != e.size && !e.encrypted => Some("the archive is damaged at this place".into()),
         _ => None,
     }
 }
@@ -195,6 +227,7 @@ struct Gate {
     ahead: u64,
     /// Finished files that wait for the next note in the journal
     waiting: Vec<(usize, u64)>,
+    noted: Instant,
 }
 
 struct Books {
@@ -217,6 +250,9 @@ struct Job<'a> {
     progress: &'a Progress,
     freeing: Option<Freeing>,
     replace: bool,
+    password: Option<String>,
+    /// The archive came from the internet.
+    foreign: bool,
     failed: Mutex<Vec<(usize, String)>>,
     /// Something that makes it useless to go on
     broken: Mutex<Option<Error>>,
@@ -248,7 +284,7 @@ fn open_archive(archive: &Path, free: bool) -> Result<File> {
 }
 
 /// On the disk, a file takes whole blocks.
-fn on_disk(size: u64) -> u64 {
+pub(crate) fn on_disk(size: u64) -> u64 {
     size.next_multiple_of(4096)
 }
 
@@ -260,14 +296,16 @@ fn prepare(archive: &Path, o: &Options) -> Result<Prepared> {
     let near = existing(&target);
     let have = disk::free_space(near).context("Cannot ask for the free space")?;
     let mut notes = Vec::new();
-    let places = places(&zip.entries, &mut notes);
+    let places = places(&zip.entries, &o.base, &mut notes);
+    let wanted = o.wanted(zip.entries.len());
+    ensure!(!o.free || o.only.is_none(), "Only a whole archive can be freed while unpacking");
     let old = if journal::path_for(archive).exists() {
         ensure!(o.free, "This archive is already partly freed. Go on with freeing, the rest of the files is only complete that way");
         Some(Journal::open(archive, zip.size, zip.list_crc, &target)?.1).flatten()
     } else {
         None
     };
-    let unfinished = |i: usize| old.as_ref().is_none_or(|s| !s.done.contains(&i));
+    let unfinished = |i: usize| wanted[i] && old.as_ref().is_none_or(|s| !s.done.contains(&i));
     if o.free {
         let a = disk::identity(&file)?;
         ensure!(a.links <= 1, "This archive has a second name on the disk (a hard link). Freeing would destroy it there as well");
@@ -277,6 +315,7 @@ fn prepare(archive: &Path, o: &Options) -> Result<Prepared> {
             if let Some(why) = hopeless(e) {
                 bail!("The archive cannot be freed while unpacking, because of {:?}: {why}. Nothing was changed", e.name);
             }
+            ensure!(!e.encrypted, "An archive with a password cannot be freed while unpacking. Nothing was changed");
             // Looks at every header before anything is touched
             if !old.as_ref().is_some_and(|s| s.parts.contains_key(&i)) {
                 Zip::data_at(&file, e).with_context(|| format!("{:?}", e.name))?;
@@ -302,7 +341,7 @@ fn prepare(archive: &Path, o: &Options) -> Result<Prepared> {
         room = room.min(spare.max(LEAST_ROOM)).max(biggest_whole(&zip));
         most + room + RESERVE
     } else {
-        zip.entries.iter().map(|e| on_disk(e.size)).fold(0u64, u64::saturating_add)
+        zip.entries.iter().enumerate().filter(|(i, _)| wanted[*i]).map(|(_, e)| on_disk(e.size)).fold(0u64, u64::saturating_add)
     };
     let ways = zip
         .entries
@@ -315,7 +354,7 @@ fn prepare(archive: &Path, o: &Options) -> Result<Prepared> {
             Kind::Link if cfg!(unix) => Way::Link,
             _ if e.pieces.is_some() => Way::Together,
             _ if o.free && on_disk(e.size) > room => Way::Bites,
-            _ if e.method == Method::Stored && e.size >= WIDE => Way::Together,
+            _ if e.method == Method::Stored && e.size >= WIDE && !e.encrypted => Way::Together,
             _ => Way::Alone,
         })
         .collect();
@@ -325,12 +364,22 @@ fn prepare(archive: &Path, o: &Options) -> Result<Prepared> {
 
 /// Looks whether it can work, and changes nothing.
 pub fn check(archive: &Path, o: &Options) -> Result<Plan> {
+    if let Some(f) = other::format(archive) {
+        return other::check(archive, f, o);
+    }
     prepare(archive, o).map(|p| p.plan)
 }
 
 pub fn run(archive: &Path, o: &Options, progress: &Progress) -> Result<Report> {
     let archive = &archive.canonicalize().with_context(|| format!("Cannot open {}", archive.display()))?;
+    if let Some(f) = other::format(archive) {
+        return other::run(archive, f, o, progress);
+    }
     let Prepared { zip, file, ways, places, mut notes, plan, target, old } = prepare(archive, o)?;
+    // A wrong password is told before anything is written.
+    if let Some((_, e)) = zip.entries.iter().enumerate().find(|(i, e)| e.lock != Lock::None && !matches!(ways[*i], Way::Done | Way::Folder | Way::Not)) {
+        secret::key(&file, e, o.password.as_deref())?;
+    }
     if plan.need > plan.have {
         bail!("Not enough space: {} are needed, {} are free. Nothing was changed", text::size(plan.need), text::size(plan.have));
     }
@@ -348,14 +397,19 @@ pub fn run(archive: &Path, o: &Options, progress: &Progress) -> Result<Report> {
         }
     }
     std::fs::create_dir_all(&target).with_context(|| format!("Cannot make the folder {}", show(&target)))?;
-    let mut folders: Vec<&Path> = paths.iter().zip(&ways).filter_map(|(p, w)| if *w == Way::Folder { Some(p.as_path()) } else { p.parent() }).collect();
+    let folder = |(p, w): (&'_ PathBuf, &Way)| match w {
+        Way::Folder => Some(p.clone()),
+        Way::Done => None,
+        _ => p.parent().map(Path::to_path_buf),
+    };
+    let mut folders: Vec<PathBuf> = paths.iter().zip(&ways).filter_map(folder).collect();
     folders.sort_unstable();
     folders.dedup();
     for f in &folders {
         std::fs::create_dir_all(f).with_context(|| format!("Cannot make the folder {}", show(f)))?;
     }
     if cfg!(windows) {
-        let n = zip.entries.iter().filter(|e| e.kind == Kind::Link).count() as u64;
+        let n = zip.entries.iter().zip(&ways).filter(|(e, w)| e.kind == Kind::Link && **w != Way::Done).count() as u64;
         if n > 0 {
             notes.push(format!("{} in the archive are symbolic links. They became text files that name their target", text::files(n)));
         }
@@ -375,7 +429,7 @@ pub fn run(archive: &Path, o: &Options, progress: &Progress) -> Result<Report> {
         }
         Some(Freeing {
             room: plan.room,
-            gate: Mutex::new(Gate { ahead: 0, waiting: Vec::new() }),
+            gate: Mutex::new(Gate { ahead: 0, waiting: Vec::new(), noted: Instant::now() }),
             turn: Condvar::new(),
             books: Mutex::new(Books { journal, eater }),
             folder: disk::open_folder(&target)?,
@@ -390,6 +444,8 @@ pub fn run(archive: &Path, o: &Options, progress: &Progress) -> Result<Report> {
         progress,
         freeing,
         replace: o.overwrite || plan.resumed,
+        password: o.password.clone(),
+        foreign: zone::marked(archive),
         failed: Mutex::new(Vec::new()),
         broken: Mutex::new(None),
         halt: AtomicBool::new(false),
@@ -407,7 +463,7 @@ pub fn run(archive: &Path, o: &Options, progress: &Progress) -> Result<Report> {
     let failed = std::mem::take(&mut *job.failed.lock().unwrap());
     report.failed.extend(failed.into_iter().map(|(i, why)| (job.zip.entries[i].name.clone(), why)));
     // Folders last, because every new file in them changes their time
-    for (e, p) in job.zip.entries.iter().zip(&job.paths).filter(|(e, _)| e.kind == Kind::Folder).rev() {
+    for ((e, p), _) in job.zip.entries.iter().zip(&job.paths).zip(&ways).filter(|((e, _), w)| e.kind == Kind::Folder && **w != Way::Done).rev() {
         if let (Some(t), Ok(f)) = (e.modified, open_to_change(p)) {
             let _ = f.set_modified(t);
         }
@@ -431,7 +487,7 @@ pub fn run(archive: &Path, o: &Options, progress: &Progress) -> Result<Report> {
     Ok(report)
 }
 
-fn open_to_change(folder: &Path) -> io::Result<File> {
+pub(crate) fn open_to_change(folder: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -446,6 +502,7 @@ fn open_to_change(folder: &Path) -> io::Result<File> {
 fn is_fatal(e: &Error) -> bool {
     e.is::<Stopped>()
         || e.is::<Fatal>()
+        || e.is::<Locked>()
         || e.chain().filter_map(|c| c.downcast_ref::<io::Error>()).any(|e| matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded))
 }
 
@@ -571,7 +628,8 @@ impl Job<'_> {
         loop {
             self.going()?;
             let mut g = f.gate.lock().unwrap();
-            if g.ahead == 0 || g.ahead + size <= f.room {
+            let due = !g.waiting.is_empty() && g.noted.elapsed() > NOTE;
+            if !due && (g.ahead == 0 || g.ahead + size <= f.room) {
                 g.ahead += size;
                 return Ok(());
             }
@@ -609,7 +667,11 @@ impl Job<'_> {
     fn note_waiting(&self) -> Result<()> {
         let Some(f) = &self.freeing else { return Ok(()) };
         let mut books = f.books.lock().unwrap();
-        let waiting = std::mem::take(&mut f.gate.lock().unwrap().waiting);
+        let waiting = {
+            let mut g = f.gate.lock().unwrap();
+            g.noted = Instant::now();
+            std::mem::take(&mut g.waiting)
+        };
         if waiting.is_empty() {
             return Ok(());
         }
@@ -645,6 +707,9 @@ impl Job<'_> {
     /// Time and permissions, and off to the disk
     fn close(&self, i: usize, f: File) -> Result<()> {
         let e = &self.zip.entries[i];
+        if self.foreign {
+            zone::mark(&self.paths[i]);
+        }
         if let Some(t) = e.modified {
             // Some file systems cannot hold every time. That is no reason to fail.
             let _ = f.set_modified(t);
@@ -683,7 +748,7 @@ impl Job<'_> {
     /// With an error comes the number of bytes that were already counted.
     fn alone_into(&self, i: usize, tools: &mut Tools, f: &mut File) -> Result<(), (Error, u64)> {
         let e = &self.zip.entries[i];
-        if e.size <= SMALL && e.packed <= SMALL && matches!(e.method, Method::Stored | Method::Deflate) {
+        if !e.encrypted && e.size <= SMALL && e.packed <= SMALL && matches!(e.method, Method::Stored | Method::Deflate) {
             let data = self.small(e, tools).map_err(|e| (e, 0))?;
             f.write_all(data).map_err(|e| (e.into(), 0))?;
             self.add(e.size);
@@ -718,7 +783,16 @@ impl Job<'_> {
     /// Unpacks from the beginning to the end, in one thread.
     fn stream(&self, e: &Entry, mut take: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let at = Zip::data_at(&self.file, e)?;
-        let raw = BufReader::with_capacity(MIB as usize, Slice { file: &self.file, at, left: e.packed });
+        let raw: Box<dyn Read> = if e.encrypted {
+            let key = secret::key(&self.file, e, self.password.as_deref())?;
+            let left = e.packed - key.before - key.after;
+            let mut end = vec![0; key.after as usize];
+            disk::read_exact_at(&self.file, &mut end, at + key.before + left).context("Cannot read the archive")?;
+            Box::new(secret::Open::new(Slice { file: &self.file, at: at + key.before, left }, left, key, end))
+        } else {
+            Box::new(Slice { file: &self.file, at, left: e.packed })
+        };
+        let raw = BufReader::with_capacity(MIB as usize, raw);
         let mut r: Box<dyn Read> = match e.method {
             Method::Deflate => Box::new(flate2::bufread::DeflateDecoder::new(raw)),
             Method::Deflate64 => Box::new(deflate64::Deflate64Decoder::with_buffer(raw)),
@@ -741,7 +815,12 @@ impl Job<'_> {
             take(&buf[..got])?;
         }
         ensure!(n == e.size, "its data in the archive is damaged (too short)");
-        ensure!(crc.finalize() == e.crc, "its data in the archive is damaged (wrong checksum)");
+        // With AES, the checksum may be left out, because the encryption has its own.
+        let no_crc = matches!(e.lock, Lock::Aes(_)) && e.crc == 0;
+        if no_crc {
+            io::copy(&mut r, &mut io::sink()).context("its data in the archive is damaged")?;
+        }
+        ensure!(no_crc || crc.finalize() == e.crc, "its data in the archive is damaged (wrong checksum)");
         Ok(())
     }
 
@@ -1003,7 +1082,10 @@ impl Job<'_> {
 }
 
 /// Reads everything and compares the checksums, without writing. Returns what is damaged.
-pub fn test(archive: &Path, progress: &Progress) -> Result<Vec<(String, String)>> {
+pub fn test(archive: &Path, password: Option<&str>, progress: &Progress) -> Result<Vec<(String, String)>> {
+    if let Some(f) = other::format(archive) {
+        return other::test(archive, f, password, progress);
+    }
     let file = open_archive(archive, false)?;
     let zip = Zip::read(&file)?;
     let job = Job {
@@ -1012,6 +1094,8 @@ pub fn test(archive: &Path, progress: &Progress) -> Result<Vec<(String, String)>
         progress,
         freeing: None,
         replace: false,
+        password: password.map(str::to_string),
+        foreign: false,
         failed: Mutex::default(),
         broken: Mutex::default(),
         halt: AtomicBool::new(false),
@@ -1019,6 +1103,9 @@ pub fn test(archive: &Path, progress: &Progress) -> Result<Vec<(String, String)>
         zip,
     };
     let entries = &job.zip.entries;
+    if let Some(e) = entries.iter().find(|e| e.lock != Lock::None && e.kind != Kind::Folder && hopeless(e).is_none()) {
+        secret::key(&job.file, e, password)?;
+    }
     progress.total.store(entries.iter().map(|e| e.size).sum(), Relaxed);
     progress.files_total.store(entries.iter().filter(|e| e.kind != Kind::Folder).count() as u64, Relaxed);
     // Pieces and small files at the same time
@@ -1041,7 +1128,7 @@ pub fn test(archive: &Path, progress: &Progress) -> Result<Vec<(String, String)>
             Err(Error::msg(why))
         } else if e.pieces.is_some() {
             Zip::data_at(&job.file, e).and_then(|d| job.piece(e, d, at, fit(&mut tools.plain, n as usize)).map(drop))
-        } else if e.size <= SMALL && e.packed <= SMALL && matches!(e.method, Method::Stored | Method::Deflate) {
+        } else if !e.encrypted && e.size <= SMALL && e.packed <= SMALL && matches!(e.method, Method::Stored | Method::Deflate) {
             job.small(e, tools).map(drop)
         } else {
             job.stream(e, |_| Ok(()))

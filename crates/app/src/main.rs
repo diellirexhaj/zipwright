@@ -3,11 +3,13 @@
 // Without this, Windows opens a console next to the window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod browse;
 mod chart;
 mod desk;
 mod icons;
 mod pages;
 mod shot;
+mod standard;
 mod theme;
 mod widgets;
 
@@ -17,12 +19,18 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 const HELP: &str = "\
-Zipwright packs and unpacks zip files on all cores, and can free the archive while it is unpacked
+Zipwright opens zip, RAR and 7z archives, packs zip files on all cores, and can free a zip file while
+it is unpacked
 
-zipwright [a zip file, or files and folders to pack]
+zipwright [an archive, or files and folders to pack]
 
-  --version    print the version
-  --help       print this text
+  --unpack <archive>   unpack it next to itself, then close
+  --pack <files>       pack them, also if they are archives
+  --register           add Zipwright to Windows, for this user: to the programs that can open
+                       archives and to the menu of the right mouse button
+  --unregister         take that back
+  --version            print the version
+  --help               print this text
 
 The program \"zipw\" does the same without a window.";
 
@@ -69,13 +77,31 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Some(how @ ("--register" | "--unregister")) => {
+            return match if how == "--register" { standard::add() } else { standard::remove() } {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Some("--unpack" | "--pack") => {}
         Some(other) if other.starts_with("--") => {
             eprintln!("zipwright does not know {other:?}.\n\n{HELP}");
             return ExitCode::from(2);
         }
         _ => {}
     }
-    let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let how = args.first().filter(|a| a.starts_with("--")).cloned();
+    let mut files: Vec<PathBuf> = std::env::args_os().skip(if how.is_some() { 2 } else { 1 }).map(PathBuf::from).collect();
+    let pack = how.as_deref() == Some("--pack");
+    if pack {
+        match standard::together(files) {
+            Some(all) => files = all,
+            None => return ExitCode::SUCCESS,
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Zipwright")
@@ -92,7 +118,10 @@ fn main() -> ExitCode {
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
             let mut desk = Desk::new(&cc.egui_ctx);
-            if !files.is_empty() {
+            if pack {
+                desk.take_to_pack(files);
+            } else {
+                desk.at_once = how.is_some();
                 desk.take(files);
             }
             Ok(Box::new(App(desk)))

@@ -10,6 +10,7 @@
 //!     wait                   until everything is worked out and drawn
 //!     frames 60              a second, for what moves on its own
 //!     press Compare          click on what has this name for a screen reader
+//!     twice photos           a double click on it
 //!     click 700 300          also: move, double, right, shift
 //!     drag 700 300 760 320   also: slide, with the right button
 //!     wheel 700 300 -3
@@ -323,7 +324,7 @@ impl Play {
             }
             "wait" => self.wait()?,
             "frames" => (0..n.first().map_or(1, |n| *n as usize)).for_each(|_| self.frame()),
-            "press" => {
+            "press" | "twice" => {
                 let same = |x: &&Named| x.acts && x.name == rest;
                 let like = |x: &&Named| x.acts && x.name.starts_with(rest);
                 let r = self.names.iter().find(same).or(self.names.iter().find(like)).map(|x| x.rect).ok_or_else(|| {
@@ -334,6 +335,9 @@ impl Play {
                     return Err(format!("{rest:?} is outside of the window at {:?}", r.center()));
                 }
                 self.click(r.center(), PointerButton::Primary);
+                if name == "twice" {
+                    self.click(r.center(), PointerButton::Primary);
+                }
             }
             "click" => self.click(at(0)?, PointerButton::Primary),
             "right" => self.click(at(0)?, PointerButton::Secondary),

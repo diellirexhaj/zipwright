@@ -20,7 +20,8 @@ Zipwright 0.1.0
 zipwright.exe   the program with a window
 zipw.exe        the same without a window: zipw --help
 
-Start zipwright.exe and drop a zip file on it to unpack it, or files and folders to pack them.
+Start zipwright.exe and drop an archive on it (zip, RAR, 7z), or files and folders to pack them.
+To open archives with it always: "Open archives with Zipwright always" on its first page.
 With "Free it meanwhile" the archive is gone at the end.
 More: https://github.com/diellirexhaj/zipwright
 '@

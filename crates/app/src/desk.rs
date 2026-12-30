@@ -1,18 +1,22 @@
 //! What the window knows, and everything that can be done in it. Work happens in threads of its own,
 //! the window only asks and listens.
 
-use crate::pages;
+use crate::browse::{Row, What, clean};
+use crate::{pages, standard};
 use egui::{Context, Ui};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use zipwright_engine::other::{self, Format, List};
 use zipwright_engine::pack::{self, Level};
 use zipwright_engine::progress::{CELLS, Stopped};
+use zipwright_engine::secret::Locked;
 use zipwright_engine::unpack::{self, Plan};
-use zipwright_engine::zip::{Entry, Kind, Zip};
+use zipwright_engine::zip::{Entry, Kind};
 use zipwright_engine::{Progress, text};
 
 pub struct Archive {
@@ -25,17 +29,42 @@ pub struct Archive {
     /// Begun before and not finished
     pub begun: bool,
     pub plan: Option<Result<Plan, String>>,
+    pub format: Format,
+    pub parts: usize,
+    /// Names with "/" everywhere, one for each entry
+    pub names: Vec<String>,
     pub search: String,
     pub sort: (Column, bool),
-    pub order: Vec<usize>,
+    /// The folder that is shown, with "/" at its end, empty for the first one
+    pub folder: String,
+    pub rows: Vec<Row>,
+    pub picked: BTreeSet<usize>,
+    pub anchor: Option<usize>,
+    /// Has to come into sight
+    pub show_row: Option<usize>,
+    /// Some of it needs a password.
+    pub locked: bool,
+    pub password: String,
+    pub wrong: bool,
+    /// A folder of the archive that is left away
+    base: String,
+}
+
+/// An archive that does not even show its list without a password
+pub struct Closed {
+    pub path: PathBuf,
+    /// The next letters go into the field.
+    pub focus: bool,
+    pub password: String,
+    pub wrong: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Column {
-    Place,
     Name,
     Size,
     Packed,
+    Changed,
 }
 
 pub struct Packing {
@@ -90,18 +119,23 @@ pub struct Done {
     pub map: Vec<f32>,
     /// To look at the result
     pub open: Option<PathBuf>,
+    /// The password was missing or wrong.
+    locked: Option<Locked>,
 }
 
 pub enum Page {
     Start,
     Archive(Box<Archive>),
+    Closed(Closed),
     Pack(Packing),
     Running(Running),
     Done(Box<Done>),
 }
 
 enum Tell {
-    Archive(u64, PathBuf, Result<(Vec<Entry>, u64), String>),
+    Archive(u64, PathBuf, String, anyhow::Result<List>),
+    /// A single file was unpacked to look at it.
+    Look(u64, Result<PathBuf, String>),
     Plan(u64, Result<Plan, String>),
     Found(u64, Result<(u64, u64), String>),
     Done(Box<Done>),
@@ -110,6 +144,14 @@ enum Tell {
 pub struct Desk {
     pub page: Page,
     pub message: Option<String>,
+    /// The same, but nothing bad
+    pub info: Option<String>,
+    /// The archive on which a job was started, to go back to it
+    pub back: Option<Box<Archive>>,
+    /// Unpack the next archive without a question, and close the window after it.
+    pub at_once: bool,
+    /// Copies of files that were opened
+    copies: Vec<PathBuf>,
     /// Off in scripts, where nobody could answer them
     pub dialogs: bool,
     ctx: Context,
@@ -128,6 +170,14 @@ pub enum Do {
     AskOut,
     Free(bool),
     Overwrite(bool),
+    /// A row was opened.
+    Enter(usize),
+    Up,
+    Folder(String),
+    Unlock,
+    UnpackPicked,
+    Back,
+    Standard,
     Level(Level),
     Unpack,
     Pack,
@@ -148,7 +198,21 @@ pub fn name_of(p: &Path) -> String {
 impl Desk {
     pub fn new(ctx: &Context) -> Self {
         let (send, get) = channel();
-        Self { page: Page::Start, message: None, dialogs: true, ctx: ctx.clone(), send, get, asked: 0, waiting: false }
+        sweep();
+        Self {
+            page: Page::Start,
+            message: None,
+            info: None,
+            back: None,
+            at_once: false,
+            copies: Vec::new(),
+            dialogs: true,
+            ctx: ctx.clone(),
+            send,
+            get,
+            asked: 0,
+            waiting: false,
+        }
     }
 
     pub fn resting(&self) -> bool {
@@ -172,27 +236,21 @@ impl Desk {
             return;
         }
         self.message = None;
-        let zip = |p: &PathBuf| std::fs::File::open(p).is_ok_and(|f| Zip::looks_like(&f)) || p.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip"));
+        self.info = None;
         if let [one] = &files[..]
-            && one.is_file()
-            && zip(one)
+            && other::is_archive(one)
         {
             let path = one.canonicalize().unwrap_or_else(|_| one.clone());
-            self.ask(move |n| {
-                let read = || -> anyhow::Result<(Vec<Entry>, u64)> {
-                    let z = Zip::read(&std::fs::File::open(&path)?)?;
-                    Ok((z.entries, z.size))
-                };
-                let r = read().map_err(words);
-                Tell::Archive(n, path, r)
-            });
+            self.read(path, String::new());
             return;
         }
-        let out = pack::default_archive(&files);
-        self.page = Page::Pack(Packing { what: files.clone(), out, level: Level::Normal, found: None });
+        self.take_to_pack(files);
+    }
+
+    fn read(&mut self, path: PathBuf, password: String) {
         self.ask(move |n| {
-            let r = pack::find(&files, &Progress::default());
-            Tell::Found(n, r.map(|f| (f.files(), f.size())).map_err(words))
+            let r = other::list(&path, Some(&password[..]).filter(|p| !p.is_empty()));
+            Tell::Archive(n, path, password, r)
         });
     }
 
@@ -217,10 +275,10 @@ impl Desk {
     fn hear(&mut self, t: Tell) {
         let now = |n: u64| n == self.asked;
         match t {
-            Tell::Archive(n, path, r) if now(n) => {
+            Tell::Archive(n, path, password, r) if now(n) => {
                 self.waiting = false;
                 match r {
-                    Ok((entries, size)) => {
+                    Ok(List { format, entries, size, parts }) => {
                         let target = unpack::default_target(&path);
                         let begun = unpack::begun(&path);
                         let mut a = Archive {
@@ -232,21 +290,67 @@ impl Desk {
                             overwrite: false,
                             begun,
                             plan: None,
+                            format,
+                            parts,
+                            names: Vec::new(),
                             search: String::new(),
-                            sort: (Column::Place, false),
-                            order: Vec::new(),
+                            sort: (Column::Name, false),
+                            folder: String::new(),
+                            rows: Vec::new(),
+                            picked: BTreeSet::new(),
+                            anchor: None,
+                            show_row: None,
+                            locked: false,
+                            password,
+                            wrong: false,
+                            base: String::new(),
                         };
+                        a.locked = a.entries.iter().any(|e| e.encrypted);
+                        a.names = a.entries.iter().map(|e| clean(&e.name, e.kind)).collect();
+                        // One folder in the archive and one around it would be one too many.
+                        if self.at_once
+                            && !begun
+                            && let Some(f) = a.only_folder()
+                        {
+                            let named = a.path.with_file_name(f.trim_end_matches('/'));
+                            if !named.exists() {
+                                a.target = named;
+                                a.base = f;
+                            }
+                        }
                         a.arrange();
                         self.page = Page::Archive(Box::new(a));
                         self.plan();
                     }
-                    Err(e) => self.message = Some(format!("{}: {e}", name_of(&path))),
+                    Err(e) => match e.downcast_ref::<Locked>() {
+                        Some(l) => self.page = Page::Closed(Closed { path, focus: true, password, wrong: l.wrong }),
+                        None => {
+                            self.at_once = false;
+                            self.message = Some(format!("{}: {e:#}", name_of(&path)));
+                        }
+                    },
                 }
             }
             Tell::Plan(n, r) if now(n) => {
                 self.waiting = false;
                 if let Page::Archive(a) = &mut self.page {
+                    let good = r.as_ref().is_ok_and(|p| p.need <= p.have);
                     a.plan = Some(r);
+                    // A password is typed first.
+                    if self.at_once && good && (!a.locked || !a.password.is_empty()) {
+                        self.act(Do::Unpack);
+                    }
+                }
+            }
+            Tell::Look(n, r) if now(n) => {
+                self.waiting = false;
+                self.info = None;
+                match r {
+                    Ok(p) => {
+                        self.info = Some(format!("{} is open as a copy. Changes to it do not get into the archive.", name_of(&p)));
+                        self.open(&p);
+                    }
+                    Err(e) => self.message = Some(e),
                 }
             }
             Tell::Found(n, r) if now(n) => {
@@ -260,6 +364,21 @@ impl Desk {
                     r.look();
                     d.looks = std::mem::take(&mut r.looks);
                     d.map = r.progress.map();
+                }
+                if let Some(l) = d.locked
+                    && let Some(mut a) = self.back.take()
+                {
+                    a.wrong = l.wrong;
+                    self.message = Some(l.to_string());
+                    self.page = Page::Archive(a);
+                    return;
+                }
+                let clean = d.error.is_none() && !d.stopped && d.failed.is_empty() && d.notes.is_empty();
+                if std::mem::take(&mut self.at_once) && clean {
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if d.gone || (d.work == Work::Unpack { free: true }) {
+                    self.back = None;
                 }
                 self.page = Page::Done(d);
             }
@@ -289,12 +408,14 @@ impl Desk {
                 looks: Vec::new(),
                 map: vec![0.0; CELLS],
                 open: None,
+                locked: None,
             };
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&p, &mut d)));
             d.seconds = begun.elapsed().as_secs_f64();
             match r {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) if e.is::<Stopped>() => d.stopped = true,
+                Ok(Err(e)) if e.is::<Locked>() => d.locked = e.downcast_ref().copied(),
                 Ok(Err(e)) => d.error = Some(words(e)),
                 Err(_) => d.error = Some("Zipwright made a mistake. Please report it".into()),
             }
@@ -302,13 +423,16 @@ impl Desk {
             ctx.request_repaint();
         });
         self.message = None;
+        self.info = None;
+        let from = std::mem::replace(&mut self.page, Page::Start);
+        self.back = if let Page::Archive(a) = from { Some(a) } else { None };
         self.page = Page::Running(Running { work, title, archive, progress, begun, looks: Vec::new(), thread: Some(thread) });
     }
 
     pub fn act(&mut self, d: Do) {
         match d {
             Do::AskArchive => {
-                if let Some(f) = self.dialog(|d| d.add_filter("Zip files", &["zip"]).add_filter("All files", &["*"]).pick_file()) {
+                if let Some(f) = self.dialog(|d| d.add_filter("Archives", &["zip", "rar", "7z"]).add_filter("All files", &["*"]).pick_file()) {
                     self.take(vec![f]);
                 }
             }
@@ -361,10 +485,75 @@ impl Desk {
                     p.level = l;
                 }
             }
-            Do::Unpack => {
+            Do::Enter(k) => {
+                let Page::Archive(a) = &mut self.page else { return };
+                match a.rows.get(k).map(|r| (&r.what, &r.name)) {
+                    Some((What::Folder, name)) => {
+                        let to = format!("{}{name}/", a.folder);
+                        a.go(to);
+                    }
+                    Some((What::File(i), _)) => {
+                        let i = *i;
+                        self.look_at(i);
+                    }
+                    None => {}
+                }
+            }
+            Do::Up => {
+                if let Page::Archive(a) = &mut self.page
+                    && !a.folder.is_empty()
+                {
+                    a.up();
+                }
+            }
+            Do::Folder(f) => {
+                if let Page::Archive(a) = &mut self.page {
+                    a.go(f);
+                }
+            }
+            Do::Unlock => {
+                if let Page::Closed(c) = &self.page
+                    && !c.password.is_empty()
+                {
+                    let (path, password) = (c.path.clone(), c.password.clone());
+                    self.read(path, password);
+                }
+            }
+            Do::Back => {
+                if let Some(a) = self.back.take() {
+                    self.message = None;
+                    self.page = Page::Archive(a);
+                    if let Page::Archive(a) = &mut self.page {
+                        a.plan = None;
+                        a.base.clear();
+                    }
+                    self.plan();
+                }
+            }
+            Do::Standard => {
+                if self.dialogs {
+                    match standard::add() {
+                        Ok(()) => {
+                            self.info = Some("Now choose Zipwright for .zip, .rar and .7z in the Windows settings. Only you can do that step.".into());
+                            let _ = std::process::Command::new("explorer").arg("ms-settings:defaultapps?registeredAppUser=Zipwright").spawn();
+                        }
+                        Err(e) => self.message = Some(e),
+                    }
+                }
+            }
+            Do::Unpack | Do::UnpackPicked => {
                 let Page::Archive(a) = &self.page else { return };
-                let (path, o) = (a.path.clone(), a.options());
-                let (title, size) = (name_of(&path), a.size);
+                let (path, mut o) = (a.path.clone(), a.options());
+                let (mut title, size) = (name_of(&path), a.size);
+                if matches!(d, Do::UnpackPicked) {
+                    let only = a.picked_entries();
+                    if only.is_empty() {
+                        return;
+                    }
+                    title = format!("{} of {title}", text::files(only.iter().filter(|&&i| a.entries[i].kind != Kind::Folder).count() as u64));
+                    (o.only, o.free) = (Some(only), false);
+                    o.base = if a.search.is_empty() { a.folder.clone() } else { String::new() };
+                }
                 self.start(Work::Unpack { free: o.free }, title, size, move |p, d| {
                     d.open = Some(o.target.clone());
                     let r = unpack::run(&path, &o, p)?;
@@ -374,9 +563,9 @@ impl Desk {
             }
             Do::Test => {
                 let Page::Archive(a) = &self.page else { return };
-                let path = a.path.clone();
+                let (path, password) = (a.path.clone(), a.options().password);
                 self.start(Work::Test, name_of(&path), a.size, move |p, d| {
-                    d.failed = unpack::test(&path, p)?;
+                    d.failed = unpack::test(&path, password.as_deref(), p)?;
                     (d.files, d.size) = (p.files_total.load(Relaxed), p.total.load(Relaxed));
                     Ok(())
                 });
@@ -399,31 +588,70 @@ impl Desk {
                 }
             }
             Do::Show(p) => {
-                let program = if cfg!(windows) {
-                    "explorer"
-                } else if cfg!(target_os = "macos") {
-                    "open"
-                } else {
-                    "xdg-open"
-                };
-                if self.dialogs && std::process::Command::new(program).arg(unpack::show(&p)).spawn().is_err() {
-                    self.message = Some("The folder could not be opened".into());
-                }
+                self.open(&p);
             }
             Do::Home => {
                 self.asked += 1;
                 self.waiting = false;
                 self.message = None;
+                self.info = None;
+                self.back = None;
+                self.at_once = false;
                 self.page = Page::Start;
             }
         }
     }
 
-    /// Chosen to be packed, so also a zip file is packed.
-    fn take_to_pack(&mut self, files: Vec<PathBuf>) {
+    fn open(&mut self, p: &Path) {
+        let program = if cfg!(windows) {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        if self.dialogs && std::process::Command::new(program).arg(unpack::show(p)).spawn().is_err() {
+            self.message = Some(format!("{} could not be opened", name_of(p)));
+        }
+    }
+
+    /// Unpacks one file into a folder for such copies and opens it.
+    fn look_at(&mut self, i: usize) {
+        let Page::Archive(a) = &self.page else { return };
+        let mut o = a.options();
+        if a.entries[i].encrypted && a.password.is_empty() {
+            self.message = Some(Locked { wrong: false }.to_string());
+            return;
+        }
+        let path = a.path.clone();
+        let base = a.names[i].rsplit_once('/').map_or(String::new(), |(f, _)| format!("{f}/"));
+        self.info = Some(format!("Unpacking {} to open it…", a.names[i]));
+        self.message = None;
+        let at = copies().join(format!("{}-{}", std::process::id(), self.copies.len()));
+        self.copies.push(at.clone());
+        (o.target, o.only, o.free, o.base, o.overwrite) = (at.clone(), Some(vec![i]), false, base, true);
+        self.ask(move |n| {
+            let get = || -> anyhow::Result<PathBuf> {
+                let r = unpack::run(&path, &o, &Progress::default())?;
+                if let Some((name, why)) = r.failed.first() {
+                    anyhow::bail!("{name}: {why}");
+                }
+                let p = std::fs::read_dir(&at)?.next().ok_or_else(|| anyhow::anyhow!("The file did not come out"))??.path();
+                let mut may = p.metadata()?.permissions();
+                may.set_readonly(true);
+                let _ = std::fs::set_permissions(&p, may);
+                Ok(p)
+            };
+            Tell::Look(n, get().map_err(words))
+        });
+    }
+
+    /// Chosen to be packed, so also an archive is packed.
+    pub fn take_to_pack(&mut self, files: Vec<PathBuf>) {
         if !files.is_empty() {
             let out = pack::default_archive(&files);
             self.message = None;
+            self.info = None;
             self.page = Page::Pack(Packing { what: files.clone(), out, level: Level::Normal, found: None });
             self.ask(move |n| Tell::Found(n, pack::find(&files, &Progress::default()).map(|f| (f.files(), f.size())).map_err(words)));
         }
@@ -477,6 +705,24 @@ impl Drop for Desk {
                 let _ = t.join();
             }
         }
+        for c in &self.copies {
+            // One that is still open in another program stays until the next day.
+            let _ = std::fs::remove_dir_all(c);
+        }
+    }
+}
+
+fn copies() -> PathBuf {
+    std::env::temp_dir().join("zipwright-open")
+}
+
+/// Takes away copies that an earlier window could not.
+fn sweep() {
+    for e in std::fs::read_dir(copies()).into_iter().flatten().flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > Duration::from_secs(24 * 3600)));
+        if old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
     }
 }
 
@@ -517,26 +763,17 @@ impl Running {
 
 impl Archive {
     pub fn options(&self) -> unpack::Options {
-        unpack::Options { target: self.target.clone(), free: self.free, overwrite: self.overwrite, ..Default::default() }
+        unpack::Options {
+            target: self.target.clone(),
+            free: self.free,
+            overwrite: self.overwrite,
+            password: Some(self.password.clone()).filter(|p| !p.is_empty()),
+            base: self.base.clone(),
+            ..Default::default()
+        }
     }
 
     pub fn files(&self) -> u64 {
         self.entries.iter().filter(|e| e.kind != Kind::Folder).count() as u64
-    }
-
-    /// Which entries the list shows, and in which order
-    pub fn arrange(&mut self) {
-        let words = self.search.to_lowercase();
-        let e = &self.entries;
-        self.order = (0..e.len()).filter(|&i| e[i].kind != Kind::Folder && (words.is_empty() || e[i].name.to_lowercase().contains(&words))).collect();
-        match self.sort.0 {
-            Column::Place => {}
-            Column::Name => self.order.sort_by_cached_key(|&i| e[i].name.to_lowercase()),
-            Column::Size => self.order.sort_by_key(|&i| u64::MAX - e[i].size),
-            Column::Packed => self.order.sort_by_key(|&i| u64::MAX - e[i].packed),
-        }
-        if self.sort.1 {
-            self.order.reverse();
-        }
     }
 }

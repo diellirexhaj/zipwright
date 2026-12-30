@@ -23,6 +23,8 @@ pub enum Method {
     Deflate64,
     Zstd,
     Other(u16),
+    Rar,
+    SevenZip,
 }
 
 impl Method {
@@ -42,6 +44,8 @@ impl Method {
             Self::Deflate => "Deflate".into(),
             Self::Deflate64 => "Deflate64".into(),
             Self::Zstd => "Zstandard".into(),
+            Self::Rar => "RAR".into(),
+            Self::SevenZip => "7z".into(),
             Self::Other(n) => match n {
                 1 => "Shrink".into(),
                 6 => "Implode".into(),
@@ -53,6 +57,17 @@ impl Method {
             },
         }
     }
+}
+
+/// How a password protects an entry of a zip file
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Lock {
+    #[default]
+    None,
+    /// With the byte that shows whether the password is right
+    Old(u8),
+    /// 1 to 3, for 128 to 256 bits
+    Aes(u8),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -83,6 +98,7 @@ pub struct Entry {
     pub kind: Kind,
     pub method: Method,
     pub encrypted: bool,
+    pub lock: Lock,
     pub crc: u32,
     pub packed: u64,
     pub size: u64,
@@ -249,6 +265,9 @@ fn entry(b: &[u8], raw: &[u8], mut extra: &[u8], shift: u64) -> Result<Entry> {
     let (mut packed, mut size, mut header) = (u64::from(u32_at(b, 20)), u64::from(u32_at(b, 24)), u64::from(u32_at(b, 42)));
     let mut name = names::decode(raw, flags & 0x800 != 0);
     let mut index = None;
+    // With a checksum that comes only after the data, the time is used instead.
+    let check = if flags & 8 != 0 { b[13] } else { b[19] };
+    let mut lock = if flags & 1 != 0 { Lock::Old(check) } else { Lock::None };
     while extra.len() >= 4 {
         let (id, n) = (u16_at(extra, 0), u16_at(extra, 2) as usize);
         if extra.len() < 4 + n {
@@ -272,7 +291,10 @@ fn entry(b: &[u8], raw: &[u8], mut extra: &[u8], shift: u64) -> Result<Entry> {
                     name = s.to_string();
                 }
             }
-            0x9901 => method = Method::Other(99),
+            0x9901 if n >= 7 && method == Method::Other(99) && (1..=3).contains(&x[4]) => {
+                method = Method::from(u16_at(x, 5));
+                lock = Lock::Aes(x[4]);
+            }
             PIECES_ID => index = Some(x),
             _ => {}
         }
@@ -287,9 +309,9 @@ fn entry(b: &[u8], raw: &[u8], mut extra: &[u8], shift: u64) -> Result<Entry> {
     } else {
         Kind::File
     };
-    let pieces = index.filter(|_| method == Method::Deflate).and_then(|x| pieces(x, size, packed));
+    let pieces = index.filter(|_| method == Method::Deflate && flags & 1 == 0).and_then(|x| pieces(x, size, packed));
     let header = header.checked_add(shift).context("The list of the zip file is damaged")?;
-    Ok(Entry { name, kind, method, encrypted: flags & 1 != 0, crc: u32_at(b, 16), packed, size, modified, mode: mode & 0o7777, header, end: 0, pieces })
+    Ok(Entry { name, kind, method, encrypted: flags & 1 != 0, lock, crc: u32_at(b, 16), packed, size, modified, mode: mode & 0o7777, header, end: 0, pieces })
 }
 
 /// What the packer knows about a file that it wrote

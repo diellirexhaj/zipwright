@@ -8,6 +8,9 @@ pub enum Icon {
     No,
     Warn,
     Find,
+    Folder,
+    File,
+    Lock,
 }
 
 /// Lines: M and L with points, C with three points for a curve, O with middle and radius for a
@@ -17,6 +20,9 @@ const fn path(i: Icon) -> &'static str {
         Icon::Ok => "M3 8.5 L6.2 11.5 L13 4.5",
         Icon::No => "M4 4 L12 12 M12 4 L4 12",
         Icon::Warn => "M8 2.6 L14 13 L2 13 Z M8 6.6 L8 9.6 M8 11.2 L8 11.5",
+        Icon::Folder => "M1.8 12.8 L1.8 3.4 L6.2 3.4 L7.6 5.2 L14.2 5.2 L14.2 12.8 Z",
+        Icon::File => "M3.6 14 L3.6 2 L9.6 2 L12.4 4.8 L12.4 14 Z M9.4 2.2 L9.4 5 L12.2 5",
+        Icon::Lock => "M3.4 7.2 L12.6 7.2 L12.6 13.6 L3.4 13.6 Z M5.2 7 L5.2 5 C5.2 1.4 10.8 1.4 10.8 5 L10.8 7",
         Icon::Find => "O7 7 4.2 M10.2 10.2 L14 14",
     }
 }

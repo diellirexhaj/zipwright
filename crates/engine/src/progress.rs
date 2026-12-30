@@ -1,10 +1,23 @@
 //! What a running job tells the outside, and the way to stop it.
 
-use std::sync::Mutex;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+
+/// Copies of it are the same one.
+#[derive(Clone, Default)]
+pub struct Progress(Arc<Numbers>);
+
+impl Deref for Progress {
+    type Target = Numbers;
+
+    fn deref(&self) -> &Numbers {
+        &self.0
+    }
+}
 
 #[derive(Default)]
-pub struct Progress {
+pub struct Numbers {
     /// Bytes of files that have to be done, before compression
     pub total: AtomicU64,
     pub done: AtomicU64,
@@ -21,7 +34,7 @@ pub struct Progress {
     pub to_test: AtomicU64,
     /// The archive in equal parts, and how many bytes of each are done with
     map: Map,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     now: Mutex<String>,
 }
 
@@ -39,7 +52,7 @@ impl Default for Map {
     }
 }
 
-impl Progress {
+impl Numbers {
     /// How much of each part of the archive is done with, from 0 to 1
     pub fn map(&self) -> Vec<f32> {
         let each = self.map.span.load(Relaxed) as f32 / CELLS as f32;
@@ -63,6 +76,11 @@ impl Progress {
 
     pub fn stop(&self) {
         self.stop.store(true, Relaxed);
+    }
+
+    /// The sign itself, for code that does not know this one
+    pub(crate) fn stop_sign(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
     }
 
     pub fn stopped(&self) -> bool {

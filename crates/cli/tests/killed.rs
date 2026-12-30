@@ -52,8 +52,8 @@ fn killed_again_and_again() {
     let mut kills = 0;
     for round in 1.. {
         let mut c = zipw().args(["unpack", "--free", "--room", "64MB", "-t"]).arg(&out).arg(&zip).spawn().unwrap();
-        // A little later every time
-        std::thread::sleep(Duration::from_millis(15 + round * 23));
+        // A little later every time, and much later when the computer is a slow one
+        std::thread::sleep(Duration::from_millis(15 + round * 23 + (round / 40) * 1000));
         if let Some(s) = c.try_wait().unwrap() {
             // A disk that cannot free parts says so with 2.
             if s.code() == Some(2) && kills == 0 && std::env::var_os("ZIPWRIGHT_NEEDS_FREEING").is_none() {
@@ -72,5 +72,13 @@ fn killed_again_and_again() {
     assert!(kills > 3);
     assert!(!zip.exists());
     assert!(sums(&out.join("src")) == before, "every byte is there");
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no journal is left");
+    let left = || -> Vec<_> { std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect() };
+    // On Windows, a deleted file keeps its name while a virus scanner still has it open.
+    for _ in 0..50 {
+        if left().len() > 1 {
+            eprintln!("still there: {:?}", left());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    assert_eq!(left(), ["out"], "no journal is left");
 }

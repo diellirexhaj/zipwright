@@ -2,7 +2,7 @@
 
 <h1 align="center">Zipwright</h1>
 
-<p align="center">Unpacks a 30 GB zip without needing 60 GB, and packs many times faster than WinRAR.<br>Free, open source, written in Rust.</p>
+<p align="center">Unpacks a 30 GB zip without needing 60 GB, and packs many times faster than WinRAR.<br>Opens zip, RAR and 7z. Free, open source, written in Rust.</p>
 
 <p align="center"><a href="#get-it">Get it</a> · <a href="#how-fast">How fast</a> · <a href="#freeing-the-archive">Freeing the archive</a> · <a href="#without-the-window">Without the window</a> · <a href="#what-it-cannot-do">What it cannot do</a></p>
 
@@ -34,6 +34,16 @@ WinRAR was set to make zip files. Its own RAR format can get smaller and was not
 
 *Small*, the slowest setting, makes 405 MB out of the first example in 15 seconds.
 
+**Reading RAR.** The same content as RAR 5 archives made by WinRAR, read and checked completely, without writing:
+
+| Checking | Zipwright | UnRAR 7.01 |
+| --- | --: | --: |
+| The folder of Blender | **1.2** | 2.8 |
+| The same as a solid archive | **1.8** | 2.5 |
+| One file of 944 MB | **1.3** | 2.1 |
+
+With writing, the disk decides more than the program does: the first archive took 10 and 13 seconds with Zipwright, 20 and 14 with UnRAR.
+
 ## Get it
 
 **Windows:** download [zipwright-windows-x64.zip](https://github.com/diellirexhaj/zipwright/releases/latest/download/zipwright-windows-x64.zip), unpack it and start `zipwright.exe`. Nothing gets installed. `zipw.exe` for the terminal is in it too. The files are not signed, so Windows may show "Windows protected your PC". Choose *More info*, then *Run anyway*.
@@ -46,13 +56,19 @@ cd zipwright
 cargo run --release
 ```
 
-Drop a zip file on the window to unpack it, or files and folders to pack them.
+Drop an archive on the window to open it, or files and folders to pack them.
 
-![An open archive with its files on the left. On the right, the folder, the choice to keep or free the archive, and how much space both need.](docs/archive.png)
+**Instead of WinRAR:** choose *Open archives with Zipwright always…* on the start page, or run `zipwright --register`. That adds Zipwright to the programs that can open zip, RAR and 7z, and puts *Unpack with Zipwright* and *Pack with Zipwright…* into the menu of the right mouse button (on Windows 11 under *Show more options*). It is only for your user and needs no administrator. Then choose Zipwright in the settings of Windows, because no program is allowed to do that step for you. `zipwright --unregister` takes it all back. Leave the program in its folder after that, or register it again.
+
+## Looking into an archive
+
+Walk through the folders as on a disk, or search all of them at once. A double click opens a single file without unpacking the rest. That is a copy, so changes to it do not get into the archive. Pick files with Ctrl and Shift, and unpack only those. Everything also works with the arrow keys, Enter and Backspace.
+
+![An open RAR archive with its folders and files on the left. On the right, the folder for them, and how much space they need.](docs/archive.png)
 
 ## Freeing the archive
 
-Choose *Free it meanwhile*. **The archive is gone at the end**, that is the point of it. This is the order for every part:
+Choose *Free it meanwhile*. It works with zip files. **The archive is gone at the end**, that is the point of it. This is the order for every part:
 
 1. The file is written and its checksum compared.
 2. The system has to confirm that it is on the disk, not only in memory.
@@ -78,6 +94,7 @@ zipw unpack game.zip --free --plan      # only say how much space that needs
 zipw pack folder -o folder.zip          # --level store, fast, normal or small
 zipw list game.zip
 zipw test game.zip                      # compare all checksums
+zipw unpack films.rar -p secret         # RAR and 7z as well, and with a password
 ```
 
 It ends with 0 if everything is fine, 1 if some files failed, and 2 if it could not run.
@@ -88,6 +105,7 @@ It ends with 0 if everything is fine, 1 if some files failed, and 2 if it could 
 - The compression is [libdeflate](https://github.com/ebiggers/libdeflate), with a small addition that lets it work on pieces of a stream (`crates/engine/vendor`).
 - Freeing means making holes in the file (`FSCTL_SET_ZERO_DATA`, `fallocate`, `F_PUNCHHOLE`). Nothing is copied or moved.
 - To stop in the middle of a huge file of another program and go on later, Zipwright notes the place between two deflate blocks, down to the bit.
+- RAR is read by [rars](https://crates.io/crates/rars) and 7z by [sevenz-rust2](https://crates.io/crates/sevenz-rust2), both written in Rust. There is no code of UnRAR in it.
 
 | Crate | What is in it |
 | --- | --- |
@@ -99,18 +117,21 @@ It ends with 0 if everything is fine, 1 if some files failed, and 2 if it could 
 
 - **Killed in the middle:** a test ends the program without a warning, starts it again, and repeats that until the archive is unpacked, over 30 times on this computer. Then every byte has to be right. Another one stops it at many points and measures what the disk really holds.
 - **With other programs:** WinRAR 7.01, .NET, Python, Info-ZIP `unzip` and the tar of Windows unpack its archives, and it unpacks those of WinRAR, .NET, Python and tar.
+- **RAR, 7z and passwords:** archives of WinRAR 7.01, normal, solid, in parts, with copies, with a password and with hidden names. Of 114 difficult RAR files from the tests of libarchive, old formats included, Zipwright and UnRAR agree on 111. The other three are damaged on purpose, and Zipwright refuses them.
 - **Damaged and evil archives:** 1,500 broken ones in every test run, names that want to leave the folder, files that are there twice, entries that share their data.
 
 **Not tested:** a real power cut. Freeing on ReFS, XFS and Btrfs: NTFS was tried here, ext4 and APFS only by the automatic tests. Deflate64 with a file from Windows Explorer, only with a small one made for the test. Archives over 8 GB. Linux and macOS by hand, only the automatic tests run there. For something that you cannot get again, keep the archive.
 
 ## What it cannot do
 
-- **Other formats:** no RAR, 7z or tar, only zip.
-- **Passwords** and split archives (`.z01`, `.zip.001`).
+- **Make RAR or 7z.** It only reads them. RAR may only be made by WinRAR, that is in its licence.
+- **Free RAR and 7z** while unpacking, or archives with a password.
+- **Set a password** when packing. It opens zip files with one, old and AES.
+- **Split zip files** (`.z01`, `.zip.001`). RAR in parts works. Tar and others do not.
 - **Add to or change** an archive that is there.
 - **Bring back an archive that was freed.** Pack the files again if you need it.
 
-If you need more formats, look at [HatchZip](https://github.com/xevrion/hatchzip). It also frees archives while unpacking, and reads 7z, RAR and tar.
+If you want to free RAR or 7z archives as well, look at [HatchZip](https://github.com/xevrion/hatchzip).
 
 ## License
 

@@ -39,6 +39,11 @@ pub fn files(n: u64) -> String {
     if n == 1 { "1 file".into() } else { format!("{} files", count(n)) }
 }
 
+/// Day and minute, as clocks here show them
+pub fn date(t: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string()
+}
+
 pub fn time(seconds: f64) -> String {
     let s = seconds.round() as u64;
     match s {

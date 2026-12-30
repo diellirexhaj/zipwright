@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 use zipwright_engine::deflate::Compressor;
 use zipwright_engine::progress::Stopped;
@@ -139,7 +139,7 @@ fn there_and_back() {
         let zip = dir.path().join(format!("{k}.zip"));
         let r = pack::run(std::slice::from_ref(&src), &zip, &pack::Options { level, ..Default::default() }, &Progress::default()).unwrap();
         assert!(r.failed.is_empty() && r.notes.is_empty());
-        assert_eq!(unpack::test(&zip, &Progress::default()).unwrap(), []);
+        assert_eq!(unpack::test(&zip, None, &Progress::default()).unwrap(), []);
         let z = Zip::read(&std::fs::File::open(&zip).unwrap()).unwrap();
         let big = z.entries.iter().find(|e| e.name == "src/big.bin").unwrap();
         assert_eq!(big.pieces.as_ref().map(|p| p.list.len()), (level != pack::Level::Store).then_some(91));
@@ -164,8 +164,19 @@ fn in_bites(zip: &Path, to: &Path, check: impl Fn(&Path)) {
     let mut most = 0;
     for round in 1.. {
         let p = Progress::default();
+        let over = AtomicBool::new(false);
         let r = std::thread::scope(|s| {
             let job = s.spawn(|| unpack::run(zip, &o, &p));
+            // On its own, because looking at the disk takes long when the computer is busy
+            s.spawn(|| {
+                while !over.load(Relaxed) {
+                    // Later every time, so that it ends
+                    if p.written.load(Relaxed) > round * 9_000_000 {
+                        p.stop();
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
             while !job.is_finished() {
                 let written = if to.exists() {
                     walkdir::WalkDir::new(to).into_iter().flatten().filter(|e| e.file_type().is_file()).map(|e| disk::used_by(e.path()).unwrap_or(0)).sum()
@@ -173,12 +184,9 @@ fn in_bites(zip: &Path, to: &Path, check: impl Fn(&Path)) {
                     0
                 };
                 most = most.max(disk::used_by(zip).unwrap_or(0) + written);
-                // Later every time, so that it ends
-                if p.written.load(Relaxed) > round * 9_000_000 {
-                    p.stop();
-                }
                 std::thread::sleep(Duration::from_millis(1));
             }
+            over.store(true, Relaxed);
             job.join().unwrap()
         });
         match r {
@@ -272,7 +280,7 @@ fn damage_loses_nothing_else() {
             // Nothing of the damaged file was freed: somebody may still save a part of it.
             assert!(std::fs::read(&zip).unwrap()[range.clone()] == whole);
         }
-        let bad = unpack::test(&zip, &Progress::default()).unwrap();
+        let bad = unpack::test(&zip, None, &Progress::default()).unwrap();
         assert!(bad.iter().any(|b| b.0 == "huge.bin") && bad.iter().any(|b| b.0 == "7.txt"));
     }
 }
@@ -352,7 +360,7 @@ fn an_archive_never_replaces_itself() {
     z.save(&zip);
     let o = unpack::Options { overwrite: true, ..options(dir.path(), false) };
     assert!(unpack::run(&zip, &o, &Progress::default()).is_err());
-    assert_eq!(unpack::test(&zip, &Progress::default()).unwrap(), []);
+    assert_eq!(unpack::test(&zip, None, &Progress::default()).unwrap(), []);
 }
 
 #[test]
@@ -391,7 +399,7 @@ fn an_archive_behind_something_else() {
     let mut both = vec![0x90; 70_001];
     both.extend(std::fs::read(&zip).unwrap());
     std::fs::write(&zip, both).unwrap();
-    assert_eq!(unpack::test(&zip, &Progress::default()).unwrap(), []);
+    assert_eq!(unpack::test(&zip, None, &Progress::default()).unwrap(), []);
 }
 
 /// Cut and changed archives give an error or a report, never a crash.
@@ -429,7 +437,7 @@ fn broken(seed: u32, rounds: usize) {
             b.truncate((x >> 3) as usize % b.len());
         }
         std::fs::write(&zip, b).unwrap();
-        let _ = unpack::test(&zip, &Progress::default());
+        let _ = unpack::test(&zip, None, &Progress::default());
         if round % 10 == 0 {
             let to = dir.path().join("out");
             let _ = unpack::run(&zip, &unpack::Options { overwrite: true, ..options(&to, false) }, &Progress::default());

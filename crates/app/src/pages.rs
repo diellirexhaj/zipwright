@@ -1,12 +1,14 @@
 //! What the window shows: the start, an archive, things to pack, a job, and its result.
 
+use crate::browse::What;
 use crate::chart::{self, Disk, FILES};
-use crate::desk::{Archive, Column, Desk, Do, Done, Packing, Page, Running, Work, name_of};
+use crate::desk::{Archive, Closed, Column, Desk, Do, Done, Packing, Page, Running, Work, name_of};
 use crate::icons::{self, Icon};
 use crate::theme::*;
 use crate::widgets::*;
 use egui::{Align, Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use std::sync::atomic::Ordering::Relaxed;
+use zipwright_engine::other::Format;
 use zipwright_engine::pack::Level;
 use zipwright_engine::progress::CELLS;
 use zipwright_engine::text::{self as t, count, files, size, time};
@@ -28,20 +30,29 @@ pub fn show(desk: &mut Desk, ui: &mut Ui) -> Option<Do> {
         write(ui.painter(), pos2(r.left() + 30.0, r.center().y), Align::Min, &m, text(), INK);
         body.min.y = r.bottom() + 1.0;
     }
+    if let Some(m) = &desk.info {
+        let r = Rect::from_min_size(body.min, vec2(body.width(), 26.0));
+        ui.painter().rect_filled(r, 0.0, G2);
+        let m = fitted(ui.painter(), m, text(), r.width() - 24.0);
+        write(ui.painter(), pos2(r.left() + 14.0, r.center().y), Align::Min, &m, text(), MID);
+        body.min.y = r.bottom() + 1.0;
+    }
+    let back = desk.back.is_some();
     let side = Rect::from_min_max(pos2(body.right() - SIDE, body.top()), body.max);
     let main = Rect::from_min_max(body.min, pos2(side.left() - 1.0, body.bottom()));
     let h = match &mut desk.page {
         Page::Start => start(ui, body),
         Page::Archive(a) => {
-            dock(ui, main, "list", |ui| list(a, ui));
-            dock(ui, side, "side", |ui| unpacking(a, ui))
+            let h = dock(ui, main, "list", |ui| list(a, ui));
+            h.or(dock(ui, side, "side", |ui| unpacking(a, ui)))
         }
+        Page::Closed(c) => dock(ui, body, "closed page", |ui| closed(c, ui)),
         Page::Pack(p) => {
             dock(ui, main, "what", |ui| sources(p, ui));
             dock(ui, side, "side", |ui| packing(p, ui))
         }
         Page::Running(r) => running(r, ui, body),
-        Page::Done(d) => done(d, ui, body),
+        Page::Done(d) => done(d, back, ui, body),
     };
     hit = hit.or(h);
     // Something is held over the window
@@ -64,7 +75,7 @@ fn bar(desk: &Desk, ui: &mut Ui, r: Rect) -> Option<Do> {
     }
     let mut x = r.right() - 7.0;
     let mut hit = None;
-    for (label, d) in [("Pack a folder…", Do::AskFolder), ("Pack files…", Do::AskFiles), ("Open a zip…", Do::AskArchive), ("Start page", Do::Home)] {
+    for (label, d) in [("Pack a folder…", Do::AskFolder), ("Pack files…", Do::AskFiles), ("Open an archive…", Do::AskArchive), ("Start page", Do::Home)] {
         let w = galley(ui.painter(), label, text(), INK).size().x + 20.0;
         if button(ui, Rect::from_min_size(pos2(x - w, r.top() + 6.0), vec2(w, 22.0)), label, true).clicked() {
             hit = Some(d);
@@ -88,9 +99,9 @@ fn start(ui: &mut Ui, r: Rect) -> Option<Do> {
         })
         .collect();
     chart::field(p, Rect::from_center_size(c - vec2(0.0, 130.0), vec2(576.0, 72.0)), &map);
-    write(p, c - vec2(0.0, 56.0), Align::Center, "Drop a zip file here to unpack it", title(), INK);
-    write(p, c - vec2(0.0, 26.0), Align::Center, "or files and folders to pack them.", text(), MID);
-    let labels = [("Open a zip…", Do::AskArchive), ("Pack files…", Do::AskFiles), ("Pack a folder…", Do::AskFolder)];
+    write(p, c - vec2(0.0, 56.0), Align::Center, "Drop an archive here to open it", title(), INK);
+    write(p, c - vec2(0.0, 26.0), Align::Center, "zip, RAR or 7z. Or files and folders to pack them.", text(), MID);
+    let labels = [("Open an archive…", Do::AskArchive), ("Pack files…", Do::AskFiles), ("Pack a folder…", Do::AskFolder)];
     let mut hit = None;
     let mut x = c.x - 0.5 * (3.0 * 126.0 + 2.0 * 8.0);
     for (l, d) in labels {
@@ -101,87 +112,271 @@ fn start(ui: &mut Ui, r: Rect) -> Option<Do> {
     }
     let p = ui.painter();
     for (k, l) in
-        ["Little space left? Zipwright can free the archive piece by piece while its files come out.", "Then both never have to fit on the disk together."]
+        ["Little space left? Zipwright can free a zip file piece by piece while its files come out.", "Then both never have to fit on the disk together."]
             .iter()
             .enumerate()
     {
         write(p, c + vec2(0.0, 66.0 + 18.0 * k as f32), Align::Center, l, text(), LOW);
+    }
+    if cfg!(windows) && button(ui, Rect::from_center_size(c + vec2(0.0, 128.0), vec2(260.0, 26.0)), "Open archives with Zipwright always…", true).clicked() {
+        hit = Some(Do::Standard);
     }
     hit
 }
 
 // An archive
 
-fn list(a: &mut Archive, ui: &mut Ui) {
-    let info = format!("{}, {}", files(a.files()), size(a.size));
-    head(ui, &name_of(&a.path), &info);
+fn list(a: &mut Archive, ui: &mut Ui) -> Option<Do> {
+    let mut hit = None;
+    let kind = if a.parts > 1 { format!("{} in {} parts", a.format.name(), a.parts) } else { a.format.name().to_string() };
+    head(ui, &name_of(&a.path), &format!("{kind}, {}, {}", files(a.files()), size(a.size)));
     let (r, _) = strip(ui, 26.0, Sense::hover());
     let field = Rect::from_min_max(r.min + vec2(28.0, 3.0), r.max - vec2(9.0, 3.0));
     icons::draw(ui.painter(), pos2(r.left() + 16.0, r.center().y), 12.0, 1.5, Icon::Find, LOW);
-    let edit = egui::TextEdit::singleline(&mut a.search).frame(egui::Frame::NONE).hint_text("Search").font(text());
+    let edit = egui::TextEdit::singleline(&mut a.search).frame(egui::Frame::NONE).hint_text("Search in all folders").font(text());
     let e = ui.put(field, edit);
     named(&e, "Search");
     if e.changed() {
         a.arrange();
     }
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+        e.request_focus();
+    }
+    let searching = !a.search.is_empty();
+    if !searching {
+        hit = hit.or(crumbs(a, ui));
+    }
     let (r, _) = strip(ui, 20.0, Sense::hover());
     ui.painter().rect_filled(r, 0.0, G2);
     let right = r.right() - 12.0;
+    let (size_at, packed_at, changed_at, how_at) = (right - 288.0, right - 206.0, right - 194.0, right - 76.0);
     let columns = [
-        ("Name", Column::Name, r.left(), right - 280.0),
-        ("Size", Column::Size, right - 280.0, right - 190.0),
-        ("Packed", Column::Packed, right - 190.0, right - 100.0),
+        ("Name", Column::Name, r.left(), size_at - 80.0),
+        ("Size", Column::Size, size_at - 80.0, size_at),
+        ("Packed", Column::Packed, size_at, packed_at),
+        ("Changed", Column::Changed, packed_at, how_at),
     ];
     for (label, c, x0, x1) in columns {
         let cell = Rect::from_min_max(pos2(x0, r.top()), pos2(x1, r.bottom()));
-        let hit = ui.interact(cell, ui.scope_id().with(("sort", label)), Sense::click());
-        named(&hit, &format!("Sort by {label}"));
+        let click = ui.interact(cell, ui.scope_id().with(("sort", label)), Sense::click());
+        named(&click, &format!("Sort by {label}"));
         let on = a.sort.0 == c;
-        let ink = if on || hit.hovered() { INK } else { LOW };
+        let ink = if on || click.hovered() { INK } else { LOW };
         let words = if on { format!("{label} {}", if a.sort.1 { "↑" } else { "↓" }) } else { label.to_string() };
-        if c == Column::Name {
-            write(ui.painter(), pos2(cell.left() + 9.0, cell.center().y), Align::Min, &words, text(), ink);
-        } else {
-            write(ui.painter(), pos2(cell.right(), cell.center().y), Align::Max, &words, text(), ink);
-        }
-        if hit.clicked() {
-            a.sort = match (on, a.sort.1) {
-                (false, _) => (c, false),
-                (true, false) => (c, true),
-                (true, true) => (Column::Place, false),
-            };
+        match c {
+            Column::Name => write(ui.painter(), pos2(cell.left() + 30.0, cell.center().y), Align::Min, &words, text(), ink),
+            Column::Changed => write(ui.painter(), pos2(changed_at, cell.center().y), Align::Min, &words, text(), ink),
+            _ => write(ui.painter(), pos2(cell.right(), cell.center().y), Align::Max, &words, text(), ink),
+        };
+        if click.clicked() {
+            a.sort = (c, on && !a.sort.1);
             a.arrange();
         }
     }
-    write(ui.painter(), pos2(right - 84.0, r.center().y), Align::Min, "Method", text(), LOW);
-    if a.order.is_empty() {
+    write(ui.painter(), pos2(how_at, r.center().y), Align::Min, "Method", text(), LOW);
+    hit = hit.or(keys(a, ui));
+    if a.rows.is_empty() {
         gap(ui, 8.0);
-        note(ui, if a.search.is_empty() { "There are no files in this archive." } else { "No file has this in its name." });
-        return;
+        note(ui, if searching { "No file has this in its name." } else { "There is nothing in this folder." });
+        return hit;
     }
-    egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW, a.order.len(), |ui, rows| {
-        for &i in &a.order[rows] {
-            let e = &a.entries[i];
-            let (r, hit) = strip(ui, ROW, Sense::hover());
+    let mut area = egui::ScrollArea::vertical().auto_shrink(false).id_salt((&a.folder, searching));
+    if let Some(k) = a.show_row.take() {
+        // Only as far as needed
+        let (id, high) = (ui.scope_id().with("rows seen"), ui.available_height());
+        let seen: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+        let y = k as f32 * ROW;
+        area = area.vertical_scroll_offset(seen.clamp((y + ROW - high).max(0.0), y.max((y + ROW - high).max(0.0))));
+    }
+    let seen = ui.scope_id().with("rows seen");
+    let out = area.show_rows(ui, ROW, a.rows.len(), |ui, rows| {
+        for k in rows {
+            let (r, row) = strip(ui, ROW, Sense::click());
+            let on = a.picked.contains(&k);
+            let e = &a.rows[k];
+            row.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &e.name));
             let p = ui.painter();
-            if hit.hovered() {
+            if on {
+                p.rect_filled(r, 0.0, G4);
+            } else if row.hovered() {
                 p.rect_filled(r, 0.0, HOVER);
             }
             let y = r.center().y;
-            let (folder, name) = e.name.rsplit_once(['/', '\\']).map_or(("", e.name.as_str()), |(a, b)| (a, b));
-            let room = right - 280.0 - r.left() - 40.0;
-            let name = fitted(p, name, text(), room);
-            let w = write(p, pos2(r.left() + 9.0, y), Align::Min, &name, text(), INK);
-            if !folder.is_empty() && room - w > 60.0 {
-                let f = fitted(p, folder, text(), room - w - 10.0);
-                write(p, pos2(r.left() + 9.0 + w + 10.0, y), Align::Min, &f, text(), LOW);
+            let entry = match e.what {
+                What::File(i) => Some(&a.entries[i]),
+                What::Folder => None,
+            };
+            icons::draw(
+                p,
+                pos2(r.left() + 17.0, y),
+                13.0,
+                1.4,
+                if entry.is_some() { Icon::File } else { Icon::Folder },
+                if entry.is_some() { LOW } else { ACCENT },
+            );
+            let room = size_at - 80.0 - r.left() - 34.0;
+            let name = fitted(p, &e.name, text(), room);
+            let w = write(p, pos2(r.left() + 30.0, y), Align::Min, &name, text(), INK);
+            let behind = match e.what {
+                What::File(i) if searching => a.names[i].rsplit_once('/').map_or(String::new(), |(f, _)| f.to_string()),
+                What::Folder => files(e.files),
+                _ => String::new(),
+            };
+            if !behind.is_empty() && room - w > 60.0 {
+                let f = fitted(p, &behind, text(), room - w - 10.0);
+                write(p, pos2(r.left() + 40.0 + w, y), Align::Min, &f, text(), LOW);
             }
-            write(p, pos2(right - 190.0, y), Align::Max, &size(e.size), mono(), INK);
-            write(p, pos2(right - 100.0, y), Align::Max, &size(e.packed), mono(), MID);
-            let (how, ink) = if e.encrypted { ("Password".to_string(), WARN) } else { (e.method.name(), LOW) };
-            write(p, pos2(right - 84.0, y), Align::Min, &how, text(), ink);
+            write(p, pos2(size_at, y), Align::Max, &size(e.size), mono(), INK);
+            write(p, pos2(packed_at, y), Align::Max, &size(e.packed), mono(), MID);
+            if let Some(m) = e.modified {
+                write(p, pos2(changed_at, y), Align::Min, &t::date(m), mono(), MID);
+            }
+            if let Some(e) = entry {
+                let how = fitted(p, &e.method.name(), text(), 60.0);
+                write(p, pos2(how_at, y), Align::Min, &how, text(), LOW);
+                if e.encrypted {
+                    icons::draw(p, pos2(right - 2.0, y), 12.0, 1.5, Icon::Lock, WARN);
+                }
+            }
+            // Two quick clicks on two rows are not a double click.
+            if row.double_clicked() && a.anchor == Some(k) && ui.input(|i| i.modifiers.is_none()) {
+                hit = Some(Do::Enter(k));
+            } else if row.clicked() {
+                let m = ui.input(|i| i.modifiers);
+                a.pick(k, m.command, m.shift);
+                ui.memory_mut(|m| m.stop_text_input());
+            } else if row.secondary_clicked() && !on {
+                a.pick(k, false, false);
+            }
+            row.context_menu(|ui| {
+                if ui.button("Open").clicked() {
+                    hit = Some(Do::Enter(k));
+                    ui.close();
+                }
+                if ui.button("Unpack what is picked").clicked() {
+                    hit = Some(Do::UnpackPicked);
+                    ui.close();
+                }
+            });
         }
     });
+    ui.data_mut(|d| d.insert_temp(seen, out.state.clamped_offset().y));
+    hit
+}
+
+/// The way to the folder that is shown. Every part of it can be clicked.
+fn crumbs(a: &Archive, ui: &mut Ui) -> Option<Do> {
+    let (r, _) = strip(ui, 24.0, Sense::hover());
+    let mut hit = None;
+    let up = Rect::from_min_size(pos2(r.left() + 9.0, r.top() + 2.0), vec2(34.0, 20.0));
+    if button(ui, up, "Up", !a.folder.is_empty()).clicked() {
+        hit = Some(Do::Up);
+    }
+    let mut x = up.right() + 9.0;
+    let mut to = String::new();
+    let parts: Vec<&str> = a.folder.split_terminator('/').collect();
+    let words: Vec<(String, String)> = std::iter::once((name_of(&a.path), String::new()))
+        .chain(parts.iter().map(|p| {
+            to = format!("{to}{p}/");
+            (p.to_string(), to.clone())
+        }))
+        .collect();
+    // If it is too long, the beginning is left away.
+    let wide = |s: &str| galley(ui.painter(), s, text(), INK).size().x + 18.0;
+    let mut first = 0;
+    while first + 1 < words.len() && words[first..].iter().map(|w| wide(&w.0)).sum::<f32>() > r.right() - x {
+        first += 1;
+    }
+    for (k, (name, to)) in words.iter().enumerate().skip(first) {
+        if k > first {
+            write(ui.painter(), pos2(x - 9.0, r.center().y), Align::Center, "/", text(), LOW);
+        }
+        let last = k + 1 == words.len();
+        let name = fitted(ui.painter(), name, text(), (r.right() - x).max(20.0));
+        let w = galley(ui.painter(), &name, text(), INK).size().x;
+        let click = ui.interact(Rect::from_min_size(pos2(x, r.top()), vec2(w, r.height())), ui.scope_id().with(("crumb", k)), Sense::click());
+        named(&click, &format!("Go to {name}"));
+        write(ui.painter(), pos2(x, r.center().y), Align::Min, &name, text(), if last || click.hovered() { INK } else { MID });
+        if click.clicked() && !last {
+            hit = Some(Do::Folder(to.clone()));
+        }
+        x += w + 18.0;
+    }
+    hit
+}
+
+fn keys(a: &mut Archive, ui: &Ui) -> Option<Do> {
+    use egui::{Key, Modifiers};
+    if ui.ctx().text_edit_focused() {
+        return None;
+    }
+    let mut hit = None;
+    ui.input_mut(|i| {
+        let page = 20;
+        let at = a.anchor.unwrap_or(0);
+        let last = a.rows.len().saturating_sub(1);
+        for (key, to) in [
+            (Key::ArrowDown, if a.picked.is_empty() { 0 } else { at + 1 }),
+            (Key::ArrowUp, at.saturating_sub(1)),
+            (Key::PageDown, at + page),
+            (Key::PageUp, at.saturating_sub(page)),
+            (Key::Home, 0),
+            (Key::End, last),
+        ] {
+            if i.consume_key(Modifiers::NONE, key) {
+                a.pick_one(to.min(last));
+            }
+        }
+        if i.consume_key(Modifiers::COMMAND, Key::A) {
+            a.picked = (0..a.rows.len()).collect();
+        }
+        if i.consume_key(Modifiers::NONE, Key::Escape) {
+            a.picked.clear();
+        }
+        if i.consume_key(Modifiers::NONE, Key::Backspace) {
+            hit = Some(Do::Up);
+        }
+        if i.consume_key(Modifiers::NONE, Key::Enter) && a.picked.len() == 1 {
+            hit = a.picked.first().map(|&k| Do::Enter(k));
+        }
+    });
+    hit
+}
+
+/// A field for a password. True if Enter was pressed in it.
+fn password(ui: &mut Ui, words: &mut String, wrong: bool, focus: bool) -> bool {
+    let (r, _) = strip(ui, 26.0, Sense::hover());
+    let field = Rect::from_min_max(r.min + vec2(9.0, 1.0), r.max - vec2(9.0, 1.0));
+    ui.painter().rect_filled(field, 0.0, G0);
+    if wrong {
+        ui.painter().rect_stroke(field, 0.0, Stroke::new(1.0, BAD), StrokeKind::Inside);
+    }
+    icons::draw(ui.painter(), pos2(field.left() + 13.0, field.center().y), 12.0, 1.5, Icon::Lock, if wrong { BAD } else { WARN });
+    let edit = egui::TextEdit::singleline(words).password(true).frame(egui::Frame::NONE).hint_text("Password").font(text());
+    let e = ui.put(Rect::from_min_max(field.min + vec2(26.0, 3.0), field.max - vec2(6.0, 2.0)), edit);
+    named(&e, "Password");
+    if focus {
+        e.request_focus();
+    }
+    e.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+}
+
+fn closed(c: &mut Closed, ui: &mut Ui) -> Option<Do> {
+    let all = ui.max_rect();
+    let box_ = Rect::from_center_size(all.center() - vec2(0.0, 40.0), vec2(360.0, 150.0));
+    dock(ui, box_, "closed", |ui| {
+        let name = fitted(ui.painter(), &name_of(&c.path), medium(), 330.0);
+        head(ui, &name, "");
+        gap(ui, 6.0);
+        note(ui, if c.wrong { "This password is wrong." } else { "Even the names in this archive are behind a password." });
+        gap(ui, 4.0);
+        if c.password.is_empty() && ui.ctx().memory(|m| m.focused().is_none()) {
+            c.focus = true;
+        }
+        let enter = password(ui, &mut c.password, c.wrong, std::mem::take(&mut c.focus));
+        gap(ui, 8.0);
+        (main_button(ui, "Open", !c.password.is_empty()) || enter).then_some(Do::Unlock)
+    })
 }
 
 /// A path that is cut at its beginning, because the end says more
@@ -273,9 +468,20 @@ fn unpacking(a: &mut Archive, ui: &mut Ui) -> Option<Do> {
         hit = Some(Do::AskTarget);
     }
     gap(ui, 10.0);
-    let (r, _) = strip(ui, 20.0, Sense::hover());
+    if a.locked {
+        let enter = password(ui, &mut a.password, a.wrong, false);
+        if ui.ctx().text_edit_focused() && !enter {
+            a.wrong = false;
+        }
+        gap(ui, 8.0);
+        if enter {
+            hit = Some(Do::Unpack);
+        }
+    }
+    let can_free = a.format == Format::Zip && !a.locked;
+    let (r, _) = strip(ui, if can_free { 20.0 } else { 0.0 }, Sense::hover());
     let left = pos2(r.left() + 9.0, r.center().y);
-    if let Some(k) = switch(ui, "Archive", left, Some(r.width() - 18.0), &["Keep the archive", "Free it meanwhile"], Some(usize::from(a.free))) {
+    if can_free && let Some(k) = switch(ui, "Archive", left, Some(r.width() - 18.0), &["Keep the archive", "Free it meanwhile"], Some(usize::from(a.free))) {
         hit = Some(Do::Free(k == 1));
     }
     gap(ui, 8.0);
@@ -293,7 +499,7 @@ fn unpacking(a: &mut Archive, ui: &mut Ui) -> Option<Do> {
         Some(Err(e)) => note_in(ui, e, BAD),
         Some(Ok(p)) => {
             can = p.need <= p.have;
-            if !a.begun {
+            if !a.begun && can_free {
                 // Without freeing the room is not known yet, then it is the usual tenth.
                 let least = a.size.max(total) + (a.size / 10).max(64 << 20);
                 let freed = if a.free { p.peak() } else { least };
@@ -305,7 +511,17 @@ fn unpacking(a: &mut Archive, ui: &mut Ui) -> Option<Do> {
             pair_in(ui, "Free space needed", &size(p.need), "", if can { INK } else { BAD });
             pair(ui, "Free space there is", &size(p.have), "");
             if !can {
-                note_in(ui, if a.free { "Not even this way there is enough space." } else { "Not enough space. Try it with \"Free it meanwhile\"." }, BAD);
+                note_in(
+                    ui,
+                    if a.free {
+                        "Not even this way there is enough space."
+                    } else if can_free {
+                        "Not enough space. Try it with \"Free it meanwhile\"."
+                    } else {
+                        "Not enough space."
+                    },
+                    BAD,
+                );
             }
         }
     }
@@ -330,10 +546,19 @@ fn unpacking(a: &mut Archive, ui: &mut Ui) -> Option<Do> {
     let label = match (a.begun, a.free) {
         (true, _) => "Go on",
         (_, true) => "Unpack and free the archive",
-        _ => "Unpack",
+        _ => "Unpack all",
     };
+    let can = can && (!a.locked || !a.password.is_empty());
     if main_button(ui, label, can) {
         hit = Some(Do::Unpack);
+    }
+    if !a.picked.is_empty() && !a.begun {
+        let n: u64 = a.picked.iter().filter_map(|&k| a.rows.get(k)).map(|r| r.files).sum();
+        let (r, _) = strip(ui, 30.0, Sense::hover());
+        let r = Rect::from_min_max(r.min + vec2(9.0, 4.0), r.max - vec2(9.0, 0.0));
+        if button_for(ui, r, &format!("Unpack only what is picked ({})", files(n)), "Unpack only what is picked") {
+            hit = Some(Do::UnpackPicked);
+        }
     }
     hit
 }
@@ -480,7 +705,7 @@ fn running(j: &Running, ui: &mut Ui, r: Rect) -> Option<Do> {
     hit
 }
 
-fn done(d: &Done, ui: &mut Ui, r: Rect) -> Option<Do> {
+fn done(d: &Done, back: bool, ui: &mut Ui, r: Rect) -> Option<Do> {
     let bad = !d.failed.is_empty() || d.error.is_some();
     let top = Rect::from_min_size(r.min, vec2(r.width(), 116.0));
     ui.painter().rect_filled(top, 0.0, G1);
@@ -501,13 +726,16 @@ fn done(d: &Done, ui: &mut Ui, r: Rect) -> Option<Do> {
     };
     icons::draw(ui.painter(), pos2(top.left() + 25.0, top.top() + 25.0), 20.0, 1.8, icon, ink);
     let w = write(ui.painter(), pos2(top.left() + 44.0, top.top() + 24.0), Align::Min, &words, title(), INK);
-    let name = fitted(ui.painter(), &d.title, text(), top.width() - w - 260.0);
+    let name = fitted(ui.painter(), &d.title, text(), top.width() - w - 360.0);
     write(ui.painter(), pos2(top.left() + 56.0 + w, top.top() + 26.0), Align::Min, &name, text(), LOW);
     let mut hit = None;
     if let Some(o) = d.open.as_ref().filter(|o| d.error.is_none() && o.is_dir())
         && button(ui, Rect::from_min_size(pos2(top.right() - 144.0, top.top() + 12.0), vec2(130.0, 24.0)), "Open the folder", true).clicked()
     {
         hit = Some(Do::Show(o.clone()));
+    }
+    if back && button(ui, Rect::from_min_size(pos2(top.right() - 284.0, top.top() + 12.0), vec2(134.0, 24.0)), "Back to the archive", true).clicked() {
+        hit = Some(Do::Back);
     }
     let free = d.work == (Work::Unpack { free: true });
     let sentence = match (&d.error, d.stopped, free, d.gone, d.work) {

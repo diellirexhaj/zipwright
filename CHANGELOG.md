@@ -8,5 +8,8 @@ First version.
 - Frees the archive while it is unpacked, on NTFS, ReFS, APFS and most Linux file systems, also inside of one huge file
 - Goes on after a stop or a crash
 - Packs on all cores into normal zip files. Large files get an index, so that Zipwright can unpack them on all cores too
+- Opens RAR and 7z, also with passwords and RAR in parts, and zip files with a password
+- Folders, a search through all of them, opening and unpacking single files
+- Can take the place of WinRAR in Windows: opens archives, and is in the menu of the right mouse button
 - Tests archives
 - A window with a map of the archive and the use of the disk, and `zipw` for the terminal

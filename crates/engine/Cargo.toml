@@ -9,15 +9,21 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+aes = "0.9"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crc32fast = "1.5"
 deflate64 = "0.1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+hmac = "0.13"
 # Can stop between two blocks and go on later, which is what makes a huge file resumable
 miniz_oxide = { version = "0.9", features = ["block-boundary"] }
+# Written without unsafe code, and faster than the unrar of RARLAB
+rars = { version = "0.13.6", default-features = false, features = ["cjk-names", "encryption", "parallel"] }
 rayon = "1"
 serde_json = "1"
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256", "brotli", "bzip2", "deflate", "lz4", "ppmd", "zstd"] }
+sha1 = "0.11"
 walkdir = "3"
 zstd = { version = "0.14", default-features = false }
 
@@ -31,6 +37,7 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storag
 libc = "0.2"
 
 [dev-dependencies]
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }
 tempfile = "3"
 walkdir = "3"
 crc32fast = "1.5"

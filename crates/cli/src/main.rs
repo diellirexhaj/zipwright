@@ -10,11 +10,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use zipwright_engine::progress::Stopped;
 use zipwright_engine::text::{count, files, parse_size, size, time};
-use zipwright_engine::zip::{Kind, Zip};
-use zipwright_engine::{Progress, pack, unpack};
+use zipwright_engine::zip::Kind;
+use zipwright_engine::{Progress, other, pack, unpack};
 
 #[derive(Parser)]
-#[command(name = "zipw", version, about = "Packs and unpacks zip files on all cores, and can free the archive while it is unpacked")]
+#[command(name = "zipw", version, about = "Packs and unpacks zip files on all cores, unpacks RAR and 7z, and can free the archive while it is unpacked")]
 struct Args {
     #[command(subcommand)]
     what: What,
@@ -22,14 +22,14 @@ struct Args {
 
 #[derive(Subcommand)]
 enum What {
-    /// Unpack a zip file
+    /// Unpack a zip, RAR or 7z archive
     #[command(visible_alias = "x")]
     Unpack {
         archive: PathBuf,
         /// Folder for the files [default: next to the archive, with its name]
         #[arg(long, short)]
         to: Option<PathBuf>,
-        /// Free the archive piece by piece while its files come out. It is GONE at the end
+        /// Free the zip file piece by piece while its files come out. It is GONE at the end
         #[arg(long, short)]
         free: bool,
         /// With --free: how much extra space may be used at a time [default: a tenth of the archive]
@@ -38,6 +38,9 @@ enum What {
         /// Replace files that are already there
         #[arg(long)]
         overwrite: bool,
+        /// For archives with a password
+        #[arg(long, short)]
+        password: Option<String>,
         /// Only say what would happen
         #[arg(long)]
         plan: bool,
@@ -66,13 +69,21 @@ enum What {
         #[arg(long, short)]
         quiet: bool,
     },
-    /// Show what is in a zip file
+    /// Show what is in an archive
     #[command(visible_alias = "l")]
-    List { archive: PathBuf },
-    /// Read a zip file completely and compare all checksums
+    List {
+        archive: PathBuf,
+        /// For archives with a password
+        #[arg(long, short)]
+        password: Option<String>,
+    },
+    /// Read an archive completely and compare all checksums
     #[command(visible_alias = "t")]
     Test {
         archive: PathBuf,
+        /// For archives with a password
+        #[arg(long, short)]
+        password: Option<String>,
         #[arg(long, short)]
         quiet: bool,
     },
@@ -157,9 +168,9 @@ fn speed(bytes: u64, seconds: f64) -> String {
 
 fn go(a: Args) -> Result<bool> {
     match a.what {
-        What::Unpack { archive, to, free, room, overwrite, plan, threads, quiet } => {
+        What::Unpack { archive, to, free, room, overwrite, password, plan, threads, quiet } => {
             let target = to.unwrap_or_else(|| unpack::default_target(&archive));
-            let o = unpack::Options { target, free, room, overwrite, threads };
+            let o = unpack::Options { target, free, room, overwrite, threads, password, ..Default::default() };
             if plan {
                 let p = unpack::check(&archive, &o)?;
                 println!("{} with {}, from an archive of {}", files(p.files), size(p.size), size(p.archive));
@@ -195,9 +206,8 @@ fn go(a: Args) -> Result<bool> {
             println!("{}: {}, {share:.1} % of the original", unpack::show(&out), size(r.packed));
             Ok(problems(&r.failed, &r.notes))
         }
-        What::List { archive } => {
-            let f = std::fs::File::open(&archive).with_context(|| format!("Cannot open {}", archive.display()))?;
-            let z = Zip::read(&f)?;
+        What::List { archive, password } => {
+            let z = other::list(&archive, password.as_deref()).with_context(|| archive.display().to_string())?;
             println!("{:>10}  {:>10}  {:<10}  Name", "Size", "Packed", "Method");
             for e in &z.entries {
                 let how = if e.kind == Kind::Folder { String::new() } else { e.method.name() };
@@ -209,10 +219,10 @@ fn go(a: Args) -> Result<bool> {
             println!("{}, {}, packed {}", files(n), size(z.entries.iter().map(|e| e.size).sum()), size(z.size));
             Ok(true)
         }
-        What::Test { archive, quiet } => {
+        What::Test { archive, password, quiet } => {
             let mut total = 0;
             let (bad, s) = watched(quiet, false, |p| {
-                let r = unpack::test(&archive, p);
+                let r = unpack::test(&archive, password.as_deref(), p);
                 total = p.total.load(Relaxed);
                 r
             })?;
